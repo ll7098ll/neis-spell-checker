@@ -28,14 +28,16 @@ from pathlib import Path
 
 from saenggibu_checker.hwp_compat import (
     SpellDialogAdapter,
+    clean_alt_hint,
     dismiss_popup_hwnd,
     make_window_stealth,
     post_close_window,
     post_key,
+    read_ctrl_text,
     scan_hancom_windows,
 )
 from saenggibu_checker.hwpx_writer import apply_issues_to_hwpx_xml, build_staging_hml
-from saenggibu_checker.korean_checker import detect_local_korean_grammar_issues
+from saenggibu_checker.korean_checker import detect_local_korean_grammar_issues, get_kiwi
 from saenggibu_checker.models import (
     CellRecord,
     CheckOptions,
@@ -53,6 +55,7 @@ from saenggibu_checker.spacing_filter import (
     detect_extra_obvious_spacing_issues,
     mark_document_repeated_terms,
     match_neis_system_exclusion,
+    sanitize_obvious_spacing_suggestions,
 )
 from saenggibu_checker.table_stitcher import resolve_issue_on_stitched_paragraph
 from saenggibu_checker.whitelist import WhitelistMatcher, normalize_hwp_token
@@ -61,6 +64,12 @@ logger = logging.getLogger(__name__)
 
 _TOKEN_SPAN_RE = re.compile(r"\S+")
 _STRIP_EDGE_PUNCT_RE = re.compile(r"^[.,!?;:\"'‘’“”()\[\]<>「」『』·]+|[.,!?;:\"'‘’“”()\[\]<>「」『』·]+$")
+_COMPAT_JAMO_RE = re.compile(r"[ㄱ-ㅎㅏ-ㅣ]")
+
+
+def _has_unbalanced_brackets(text: str) -> bool:
+    """Return True if parentheses `()` or square brackets `[]` are unbalanced inside `text`."""
+    return text.count("(") != text.count(")") or text.count("[") != text.count("]")
 
 
 def _jamo_similarity(a: str, b: str) -> float:
@@ -74,6 +83,53 @@ def _jamo_similarity(a: str, b: str) -> float:
     return difflib.SequenceMatcher(None, na, nb).ratio()
 
 
+def _pick_no_suggestion_token(tok_matches: list[re.Match[str]], ctx: str, para_text: str) -> str:
+    """Pick the most likely unknown/typo token when Hancom offers NO suggestions."""
+    cleaned_toks = [
+        _STRIP_EDGE_PUNCT_RE.sub("", m.group(0)) or m.group(0) for m in tok_matches
+    ]
+
+    # 1) Direct standalone compat jamo typo (e.g. 'ㅋㅋ', 'ㄱㅡㄲ')
+    for ct in cleaned_toks:
+        if _COMPAT_JAMO_RE.search(ct):
+            return ct
+
+    # 2) Offline Kiwi anomaly scoring (finds first/last-word typos instead of blindly picking center token!)
+    kiwi = get_kiwi()
+    if kiwi is not None and len(cleaned_toks) >= 2:
+        per_char_scores: list[tuple[float, bool, int]] = []
+        for i, ct in enumerate(cleaned_toks):
+            if not ct or ct.isdigit():
+                per_char_scores.append((0.0, False, i))
+                continue
+            try:
+                toks, score = kiwi.analyze(ct)[0]
+                has_un = any(t.tag == "UN" for t in toks)
+                per_char_scores.append((score / max(1, len(ct)), has_un, i))
+            except Exception:
+                per_char_scores.append((0.0, False, i))
+        un_cands = [i for _, has_un, i in per_char_scores if has_un]
+        if len(un_cands) == 1:
+            return cleaned_toks[un_cands[0]]
+        sorted_sc = sorted(per_char_scores, key=lambda x: x[0])
+        worst_sc, _, worst_i = sorted_sc[0]
+        second_sc = sorted_sc[1][0]
+        # Only override positional fallback when one token is clearly anomalous vs the rest
+        if second_sc - worst_sc >= 2.2:
+            return cleaned_toks[worst_i]
+
+    # 3) Positional fallback: center token for 3+ words, boundary check for 2 words
+    if len(cleaned_toks) >= 3:
+        return cleaned_toks[len(cleaned_toks) // 2]
+    if para_text:
+        norm_p = normalize_hwp_token(para_text)
+        if norm_p.startswith(ctx):
+            return cleaned_toks[0]
+        if norm_p.endswith(ctx):
+            return cleaned_toks[-1]
+    return cleaned_toks[-1]
+
+
 def extract_flagged_word_from_context(
     context: str,
     suggestions: list[str],
@@ -81,8 +137,9 @@ def extract_flagged_word_from_context(
 ) -> str:
     """Identify the exact flagged word/phrase inside Hancom's spellcheck `context` snippet without COM.
 
-    Uses Jamo-level NFD similarity against `suggestions[0]` (covering typos, spacing splits,
-    and multi-word phrases), with a center-token heuristic when no suggestion is offered.
+    Evaluates n-grams from 1 up to max(sugg_wc + 2, 4) so BOTH multi-word splits (1 -> 3+ words,
+    e.g. '탐구새싹이1' -> '탐구 새싹이 1') and multi-word merges (3+ -> 1 word) match accurately,
+    while penalizing candidates that slice across bracket boundaries!
     """
     ctx = normalize_hwp_token(context)
     if not ctx:
@@ -101,34 +158,43 @@ def extract_flagged_word_from_context(
         sugg_wc = len(sugg_words)
         sugg_compact = re.sub(r"\s+", "", first_sugg)
         sugg_clean = _STRIP_EDGE_PUNCT_RE.sub("", first_sugg)
+        sugg_unbalanced = _has_unbalanced_brackets(first_sugg)
 
         best_score = -1.0
         best_cand = ""
         center_idx = len(tok_matches) / 2.0
 
-        # Evaluate candidate n-grams of length max(1, sugg_wc - 1) .. min(len, sugg_wc + 1)
-        min_n = max(1, sugg_wc - 1)
-        max_n = min(len(tok_matches), sugg_wc + 1)
+        # Always include n=1..max(sugg_wc+2, 4) so 1->3+ splits and 3+->1 merges are NEVER missed!
+        min_n = 1
+        max_n = min(len(tok_matches), max(sugg_wc + 2, 4))
         for n in range(min_n, max_n + 1):
             for i in range(0, len(tok_matches) - n + 1):
                 s_off = tok_matches[i].start()
                 e_off = tok_matches[i + n - 1].end()
                 raw_phrase = ctx[s_off:e_off]
                 clean_phrase = _STRIP_EDGE_PUNCT_RE.sub("", raw_phrase) or raw_phrase
-                # Prefer clean_phrase unless suggestion itself carries punctuation
-                cand = raw_phrase if (first_sugg and first_sugg[-1] in ".!?," and raw_phrase[-1] in ".!?,") else clean_phrase
+                # Prefer clean_phrase unless suggestion itself carries trailing sentence punctuation
+                cand = (
+                    raw_phrase
+                    if (first_sugg and first_sugg[-1] in ".!?," and raw_phrase[-1] in ".!?,")
+                    else clean_phrase
+                )
 
                 # Exact same as suggestion -> skip unless nothing else matches (a typo differs from suggestion!)
                 is_identical = (cand == first_sugg) or (clean_phrase == sugg_clean)
 
                 cand_compact = re.sub(r"\s+", "", cand)
                 if cand_compact == sugg_compact and not is_identical:
-                    # Pure spacing match (e.g. '수학문제를' vs '수학 문제를') -> highest possible score!
+                    # Pure spacing match (e.g. '수학문제를' vs '수학 문제를', '탐구새싹이1' vs '탐구 새싹이 1') -> highest score!
                     score = 1.95
                 else:
                     score = _jamo_similarity(cand, first_sugg)
                     if is_identical:
                         score -= 0.45
+
+                # Strong penalty if candidate slices across a bracket boundary (e.g. '탐구새싹이1) 구운')
+                if _has_unbalanced_brackets(cand) and not sugg_unbalanced:
+                    score -= 0.65
 
                 # Mild preference for center token (Hancom shows ~1 word before & ~1 word after)
                 mid = i + n / 2.0
@@ -141,21 +207,7 @@ def extract_flagged_word_from_context(
         if best_cand and best_score >= 0.35:
             return best_cand
 
-    # No suggestion (e.g. severe typo '귺롷게'): Hancom displays [prev_word] [WRONG_WORD] [next_word]
-    if len(tok_matches) >= 3:
-        mid_tok = tok_matches[len(tok_matches) // 2].group(0)
-        return _STRIP_EDGE_PUNCT_RE.sub("", mid_tok) or mid_tok
-
-    # 2 tokens: check if para_text reveals which end is at boundary
-    t0 = _STRIP_EDGE_PUNCT_RE.sub("", tok_matches[0].group(0)) or tok_matches[0].group(0)
-    t1 = _STRIP_EDGE_PUNCT_RE.sub("", tok_matches[1].group(0)) or tok_matches[1].group(0)
-    if para_text:
-        norm_p = normalize_hwp_token(para_text)
-        if norm_p.startswith(ctx):
-            return t0
-        if norm_p.endswith(ctx):
-            return t1
-    return t1
+    return _pick_no_suggestion_token(tok_matches, ctx, para_text)
 
 
 def match_context_to_staged_paragraph(
@@ -172,7 +224,7 @@ def match_context_to_staged_paragraph(
     if n_paras == 0:
         return -1, -1, -1, word
 
-    def _find_in_para(p_idx: int, start_from: int) -> tuple[int, int, str] | None:
+    def _find_in_para(p_idx: int, start_from: int, require_ctx: bool = False) -> tuple[int, int, str] | None:
         vtxt = staged_paragraphs[p_idx].virtual_text
         if not vtxt:
             return None
@@ -194,6 +246,8 @@ def match_context_to_staged_paragraph(
                         we = w_idx + len(word)
                         return w_idx, we, vtxt[max(0, w_idx - 8):we]
                 return c_idx, c_idx + len(ctx), ctx
+        if require_ctx:
+            return None
         # 2) Try word match directly
         if word:
             w_idx = vtxt.find(word, start_from)
@@ -202,30 +256,173 @@ def match_context_to_staged_paragraph(
                 return w_idx, we, vtxt[max(0, w_idx - 8):we]
         return None
 
-    # First pass: exact context search from min_para_idx forward
+    start_p = max(0, min_para_idx)
+
+    # First pass: exact context search from min_para_idx forward (high confidence)
     if ctx:
-        for p_idx in range(max(0, min_para_idx), n_paras):
+        for p_idx in range(start_p, n_paras):
             vtxt = staged_paragraphs[p_idx].virtual_text
-            sf = min_char_pos if p_idx == min_para_idx else 0
-            if ctx in vtxt[sf:] or (p_idx == min_para_idx and ctx in vtxt[max(0, sf - len(ctx)):]):
-                hit = _find_in_para(p_idx, sf)
+            sf = min_char_pos if p_idx == start_p else 0
+            if ctx in vtxt[sf:] or (p_idx == start_p and ctx in vtxt[max(0, sf - len(ctx)):]):
+                hit = _find_in_para(p_idx, sf, require_ctx=True)
                 if hit is not None:
                     return p_idx, hit[0], hit[1], hit[2]
 
-    # Second pass: partial context (first/last 12 chars) + word match forward
-    for p_idx in range(max(0, min_para_idx), n_paras):
-        sf = min_char_pos if p_idx == min_para_idx else 0
-        hit = _find_in_para(p_idx, sf)
+    # Second pass: bounded local lookahead (<=12 paras) for word-only fallback (prevents cursor runaway!)
+    local_end = min(n_paras, start_p + 12)
+    for p_idx in range(start_p, local_end):
+        sf = min_char_pos if p_idx == start_p else 0
+        hit = _find_in_para(p_idx, sf, require_ctx=False)
         if hit is not None:
             return p_idx, hit[0], hit[1], hit[2]
 
-    # Third pass: fallback scan from beginning in case cursor overshot
-    for p_idx in range(0, min(n_paras, max(0, min_para_idx))):
-        hit = _find_in_para(p_idx, 0)
+    # Third pass: remaining forward paragraphs
+    for p_idx in range(local_end, n_paras):
+        hit = _find_in_para(p_idx, 0, require_ctx=False)
+        if hit is not None:
+            return p_idx, hit[0], hit[1], hit[2]
+
+    # Fourth pass: fallback scan from beginning in case cursor overshot
+    for p_idx in range(0, min(n_paras, start_p)):
+        hit = _find_in_para(p_idx, 0, require_ctx=False)
         if hit is not None:
             return p_idx, hit[0], hit[1], hit[2]
 
     return -1, -1, -1, word
+
+
+def build_unique_staging_plan(
+    staged_paragraphs: list[StitchedParagraph],
+) -> tuple[list[StitchedParagraph], dict[str, list[int]]]:
+    """Deduplicate identical `virtual_text` paragraphs for No-COM F8 staging.
+
+    Prevents consecutive identical class-template sentences from triggering `ui_sig == last_ui_sig`
+    skips or premature scan termination while speeding up F8 scanning on repetitive class records.
+    """
+    unique_staged: list[StitchedParagraph] = []
+    vtext_to_indices: dict[str, list[int]] = {}
+    for orig_idx, sp in enumerate(staged_paragraphs):
+        vt = sp.virtual_text
+        if vt not in vtext_to_indices:
+            unique_staged.append(sp)
+            vtext_to_indices[vt] = []
+        vtext_to_indices[vt].append(orig_idx)
+    return unique_staged, vtext_to_indices
+
+
+def expand_nocom_hit_to_paragraphs(
+    *,
+    display_word: str,
+    suggestions: list[str],
+    category: str,
+    help_text: str,
+    context: str,
+    char_s: int,
+    char_e: int,
+    anchor: str,
+    target_indices: list[int],
+    staged_paragraphs: list[StitchedParagraph],
+    options: CheckOptions,
+    whitelist: WhitelistMatcher,
+    start_index: int,
+) -> list[SpellIssue]:
+    """Expand one deduplicated No-COM F8 hit onto every matching student `StitchedParagraph` independently."""
+    emitted: list[SpellIssue] = []
+    cur_idx = start_index
+    for orig_p_idx in target_indices:
+        st_para = staged_paragraphs[orig_p_idx] if 0 <= orig_p_idx < len(staged_paragraphs) else None
+        matched_rec = st_para.primary_record if st_para is not None else None
+        para_text = st_para.virtual_text if st_para is not None else context
+        student_hint = st_para.location_label if st_para is not None else ""
+
+        is_neis_sys, neis_reason = match_neis_system_exclusion(
+            display_word,
+            context or para_text,
+            matched_rec,
+            para_text=para_text,
+            char_start=char_s,
+            char_end=char_e,
+            exclude_volunteer=options.exclude_volunteer_all,
+            exclude_club_names=options.exclude_club_names,
+        )
+        is_wl, wl_reason = (
+            (True, neis_reason)
+            if is_neis_sys
+            else whitelist.match(
+                display_word,
+                suggestions=suggestions,
+                dynamic_club_names=(matched_rec.club_names if matched_rec is not None else None),
+            )
+        )
+
+        if is_wl:
+            cur_idx += 1
+            raw_issue = SpellIssue(
+                index=cur_idx,
+                original_word=display_word,
+                suggestions=list(suggestions),
+                selected_replacement="",
+                category="자동 제외",
+                help_text="",
+                context=context or para_text[:80],
+                action=IssueAction.WHITELIST_SKIPPED,
+                kind=IssueKind.TYPO,
+                selected=False,
+                raw_saveblock=display_word,
+                context_anchor=anchor,
+                staged_para_idx=orig_p_idx,
+                staged_para_text=para_text,
+                staged_para_dup_rank=0,
+                char_start=char_s,
+                char_end=char_e,
+                student_hint=student_hint,
+                whitelist_reason=wl_reason,
+                source_detector="한글 맞춤법(호환)",
+            )
+        else:
+            kind = classify_spell_issue(
+                display_word,
+                suggestions,
+                category,
+                help_text,
+                para_text=para_text,
+                matched_record=matched_rec,
+            )
+            eff_suggestions = sanitize_obvious_spacing_suggestions(
+                display_word, suggestions, kind, options.spacing_policy
+            )
+            default_checked = default_selected_for_kind(kind, options.spacing_policy)
+            cur_idx += 1
+            raw_issue = SpellIssue(
+                index=cur_idx,
+                original_word=display_word,
+                suggestions=eff_suggestions,
+                selected_replacement=eff_suggestions[0] if eff_suggestions else "",
+                category=category or kind.value,
+                help_text=help_text,
+                context=context or para_text[:80],
+                action=IssueAction.PENDING,
+                kind=kind,
+                selected=default_checked,
+                raw_saveblock=display_word,
+                context_anchor=anchor,
+                staged_para_idx=orig_p_idx,
+                staged_para_text=para_text,
+                staged_para_dup_rank=0,
+                char_start=char_s,
+                char_end=char_e,
+                student_hint=student_hint,
+                whitelist_reason="",
+                source_detector="한글 맞춤법(호환)",
+            )
+        resolved = (
+            resolve_issue_on_stitched_paragraph(raw_issue, st_para)
+            if st_para is not None
+            else raw_issue
+        )
+        if resolved is not None:
+            emitted.append(resolved)
+    return emitted
 
 
 class NoComHancomEngine:
@@ -324,7 +521,8 @@ class NoComHancomEngine:
 
         tmp_dir = Path(tempfile.mkdtemp(prefix="saenggibu_scan_nocom_"))
         stage_stem = f"sgb_stage_{int(time.time() * 1000) % 1000000}"
-        stage_hml = build_staging_hml([sp.virtual_text for sp in staged_paragraphs], tmp_dir / f"{stage_stem}.hml")
+        unique_staged, vtext_to_indices = build_unique_staging_plan(staged_paragraphs)
+        stage_hml = build_staging_hml([sp.virtual_text for sp in unique_staged], tmp_dir / f"{stage_stem}.hml")
 
         pre_pids = get_running_hwp_pids()
         proc: subprocess.Popen | None = None
@@ -502,12 +700,16 @@ class NoComHancomEngine:
                                 cached_poll_sig = None
                                 suggestions = [first_edit] if first_edit else []
                                 help_text = ""
-                                wrong_hint = ""
                             else:
                                 context, first_edit, category = adapter.read_poll_signature()
                                 suggestions = [first_edit] if first_edit else []
                                 help_text = ""
-                                wrong_hint = ""
+
+                            wrong_hint = ""
+                            if adapter.edit_wrong is not None:
+                                wrong_hint = clean_alt_hint(
+                                    read_ctrl_text(adapter.edit_wrong, is_win32_edit=adapter.is_win32_dialog)
+                                )
 
                             # Detect completion standby state (context empty after last hit)
                             if not context and not first_edit:
@@ -533,7 +735,15 @@ class NoComHancomEngine:
                             ui_sig = (context, first_edit, category)
                             if ui_sig == last_ui_sig:
                                 same_sig_count += 1
-                                if same_sig_count <= 2:
+                                ws_stall = scan_hancom_windows(target_pid)
+                                if ws_stall.popup_hwnd:
+                                    dismiss_popup_hwnd(ws_stall.popup_hwnd, ws_stall.popup_title, stealth=self._stealth)
+                                    adapter.trigger_close()
+                                    break
+                                if adapter.is_start_ready_again():
+                                    adapter.trigger_close()
+                                    break
+                                if same_sig_count <= 3:
                                     adapter.trigger_skip()
                                     pop_hwnd, pop_title, cached_poll_sig = self._wait_ui_advance(
                                         adapter, ui_sig, target_pid, min(options.step_timeout_sec, 1.5)
@@ -545,23 +755,40 @@ class NoComHancomEngine:
                             same_sig_count = 0
                             last_ui_sig = ui_sig
 
-                            display_word = wrong_hint or extract_flagged_word_from_context(context, suggestions)
-                            p_idx, char_s, char_e, anchor = match_context_to_staged_paragraph(
-                                staged_paragraphs,
+                            # Locate candidate paragraph by context first so `para_text` assists boundary extraction!
+                            pre_p_idx, _, _, _ = match_context_to_staged_paragraph(
+                                unique_staged,
+                                context,
+                                wrong_hint,
+                                min_para_idx=cursor_para,
+                                min_char_pos=cursor_char,
+                            )
+                            hint_para_text = (
+                                unique_staged[pre_p_idx].virtual_text
+                                if 0 <= pre_p_idx < len(unique_staged)
+                                else ""
+                            )
+                            display_word = wrong_hint or extract_flagged_word_from_context(
+                                context,
+                                suggestions,
+                                para_text=hint_para_text,
+                            )
+                            u_idx, char_s, char_e, anchor = match_context_to_staged_paragraph(
+                                unique_staged,
                                 context,
                                 display_word,
                                 min_para_idx=cursor_para,
                                 min_char_pos=cursor_char,
                             )
 
-                            st_para = staged_paragraphs[p_idx] if 0 <= p_idx < len(staged_paragraphs) else None
-                            matched_rec = st_para.primary_record if st_para is not None else None
-                            para_text = st_para.virtual_text if st_para is not None else context
-                            student_hint = st_para.location_label if st_para is not None else ""
+                            u_para = unique_staged[u_idx] if 0 <= u_idx < len(unique_staged) else None
+                            u_vtext = u_para.virtual_text if u_para is not None else context
 
-                            if p_idx >= 0:
-                                cursor_para = p_idx
-                                cursor_char = max(0, char_e)
+                            if u_idx >= 0:
+                                # Only advance cursor monotonically when match wasn't a backward wraparound
+                                if u_idx > cursor_para or (u_idx == cursor_para and char_e >= cursor_char):
+                                    cursor_para = u_idx
+                                    cursor_char = max(0, char_e)
 
                             if suggestions and display_word == suggestions[0]:
                                 adapter.trigger_skip()
@@ -570,107 +797,50 @@ class NoComHancomEngine:
                                 )
                                 continue
 
-                            is_neis_sys, neis_reason = match_neis_system_exclusion(
+                            # Read help_text (and full suggestions for likely TYPO) ONCE per unique hit!
+                            _, help_text, _, _, _, _ = adapter.read_fields(read_help=True, read_list=False)
+                            probe_rec = u_para.primary_record if u_para is not None else None
+                            probe_kind = classify_spell_issue(
                                 display_word,
-                                context or para_text,
-                                matched_rec,
-                                para_text=para_text,
-                                char_start=char_s,
-                                char_end=char_e,
+                                suggestions,
+                                category,
+                                help_text,
+                                para_text=u_vtext,
+                                matched_record=probe_rec,
                             )
-                            is_wl, wl_reason = (
-                                (True, neis_reason)
-                                if is_neis_sys
-                                else whitelist.match(
-                                    display_word,
-                                    suggestions=suggestions,
-                                    dynamic_club_names=(matched_rec.club_names if matched_rec is not None else None),
-                                )
-                            )
+                            if default_selected_for_kind(probe_kind, options.spacing_policy) and probe_kind == IssueKind.TYPO:
+                                _, _, full_suggs, _, _, _ = adapter.read_fields(read_help=False, read_list=True)
+                                if full_suggs:
+                                    suggestions = full_suggs
 
-                            if is_wl:
-                                issue_idx += 1
-                                raw_issue = SpellIssue(
-                                    index=issue_idx,
-                                    original_word=display_word,
-                                    suggestions=suggestions,
-                                    selected_replacement="",
-                                    category="자동 제외",
-                                    help_text="",
-                                    context=context or para_text[:80],
-                                    action=IssueAction.WHITELIST_SKIPPED,
-                                    kind=IssueKind.TYPO,
-                                    selected=False,
-                                    raw_saveblock=display_word,
-                                    context_anchor=anchor,
-                                    staged_para_idx=p_idx,
-                                    staged_para_text=para_text,
-                                    staged_para_dup_rank=0,
-                                    char_start=char_s,
-                                    char_end=char_e,
-                                    student_hint=student_hint,
-                                    whitelist_reason=wl_reason,
-                                    source_detector="한글 맞춤법(호환)",
-                                )
-                                resolved = (
-                                    resolve_issue_on_stitched_paragraph(raw_issue, st_para)
-                                    if st_para is not None
-                                    else raw_issue
-                                )
-                                if resolved is not None:
-                                    issues.append(resolved)
-                            else:
-                                # Read help_text only for non-whitelisted items (saves UIA roundtrips!)
-                                _, help_text, _, _, _, _ = adapter.read_fields(read_help=True, read_list=False)
-                                kind = classify_spell_issue(
-                                    display_word,
-                                    suggestions,
-                                    category,
-                                    help_text,
-                                    para_text=para_text,
-                                    matched_record=matched_rec,
-                                )
-                                default_checked = default_selected_for_kind(kind, options.spacing_policy)
-                                if default_checked and kind == IssueKind.TYPO:
-                                    _, _, full_suggs, _, _, _ = adapter.read_fields(read_help=False, read_list=True)
-                                    if full_suggs:
-                                        suggestions = full_suggs
-                                issue_idx += 1
-                                raw_issue = SpellIssue(
-                                    index=issue_idx,
-                                    original_word=display_word,
-                                    suggestions=suggestions,
-                                    selected_replacement=suggestions[0] if suggestions else "",
-                                    category=category or kind.value,
-                                    help_text=help_text,
-                                    context=context or para_text[:80],
-                                    action=IssueAction.PENDING,
-                                    kind=kind,
-                                    selected=default_checked,
-                                    raw_saveblock=display_word,
-                                    context_anchor=anchor,
-                                    staged_para_idx=p_idx,
-                                    staged_para_text=para_text,
-                                    staged_para_dup_rank=0,
-                                    char_start=char_s,
-                                    char_end=char_e,
-                                    student_hint=student_hint,
-                                    whitelist_reason="",
-                                    source_detector="한글 맞춤법(호환)",
-                                )
-                                resolved = (
-                                    resolve_issue_on_stitched_paragraph(raw_issue, st_para)
-                                    if st_para is not None
-                                    else raw_issue
-                                )
-                                if resolved is not None:
-                                    issues.append(resolved)
+                            target_indices = (
+                                vtext_to_indices.get(u_vtext, [-1])
+                                if u_para is not None
+                                else [-1]
+                            )
+                            expanded = expand_nocom_hit_to_paragraphs(
+                                display_word=display_word,
+                                suggestions=suggestions,
+                                category=category,
+                                help_text=help_text,
+                                context=context,
+                                char_s=char_s,
+                                char_e=char_e,
+                                anchor=anchor,
+                                target_indices=target_indices,
+                                staged_paragraphs=staged_paragraphs,
+                                options=options,
+                                whitelist=whitelist,
+                                start_index=issue_idx,
+                            )
+                            issue_idx += len(expanded)
+                            issues.extend(expanded)
 
                             if issue_idx % 3 == 1:
-                                pct = 28 + int(60 * (max(0, cursor_para) + 1) / max(1, len(staged_paragraphs)))
+                                pct = 28 + int(60 * (max(0, cursor_para) + 1) / max(1, len(unique_staged)))
                                 emit(
                                     min(89, pct),
-                                    f"호환(No-COM) 맞춤법 분석 중 ({max(0, cursor_para) + 1}/{len(staged_paragraphs)} 문단 · {len(issues)}건)",
+                                    f"호환(No-COM) 맞춤법 분석 중 ({max(0, cursor_para) + 1}/{len(unique_staged)} 고유 문단 · {len(issues)}건)",
                                 )
 
                             adapter.trigger_skip()
@@ -714,12 +884,22 @@ class NoComHancomEngine:
 
         if not was_cancelled:
             emit(91, "본문 연속 공백 · 조사 호응 · 로컬 문법 보완 전수 검사 중...")
+            # Restore natural document reading order after deduplicated staging fan-out
+            issues.sort(
+                key=lambda x: (
+                    x.staged_para_idx if x.staged_para_idx >= 0 else 10**9,
+                    x.virtual_char_start if x.virtual_char_start >= 0 else x.char_start,
+                    x.index,
+                )
+            )
             issues = deduplicate_stage1_issues(issues)
             extra_spacing = detect_extra_obvious_spacing_issues(
                 cell_records,
                 issues,
                 start_index=len(issues),
                 stitched_paragraphs=staged_paragraphs,
+                exclude_volunteer=options.exclude_volunteer_all,
+                exclude_club_names=options.exclude_club_names,
             )
             issues.extend(extra_spacing)
             if options.check_korean_grammar_local or options.check_punctuation_integrity:

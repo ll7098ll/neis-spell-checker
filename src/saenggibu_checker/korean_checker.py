@@ -25,6 +25,7 @@ from saenggibu_checker.models import (
     SpellIssue,
     StitchedParagraph,
 )
+from saenggibu_checker.neis_filter import find_club_protected_spans
 from saenggibu_checker.officer_checker import find_officer_protected_spans
 from saenggibu_checker.spacing_filter import compute_para_dup_ranks
 from saenggibu_checker.whitelist import WhitelistMatcher, strip_token_punctuation
@@ -267,7 +268,7 @@ _DROPPED_SS_RULES: tuple[tuple[re.Pattern[str], str, str], ...] = (
     (re.compile(r"(?<![가-힣])([가-힣]*?)(왓)(다|습니다|음|으며|으나|는데)(?![가-힣])"), "왔", "과거 시제 '왔' 받침 오타"),
     (re.compile(r"(?<![가-힣])([가-힣]+?)(렷)(다|습니다|음|으며|으나|는데|고|지만)(?![가-힣])"), "렸", "과거 시제 '렸' 받침 오타"),
 )
-_DROPPED_SS_EXCEPTIONS = {"빼앗다", "빼앗고", "빼앗아", "빼앗음", "빼앗으며", "빼앗으나", "빼앗는데", "빼앗습니다"}
+_DROPPED_SS_EXCEPTIONS = {"빼앗다", "빼앗고", "빼앗아", "빼앗음", "빼앗으며", "빼앗으나", "빼앗는데", "빼앗습니다", "빼앗지만"}
 
 # Unambiguous Korean spelling errors (100% non-standard regardless of context)
 _UNAMBIGUOUS_TYPO_RULES: tuple[tuple[re.Pattern[str], str, str], ...] = (
@@ -278,9 +279,9 @@ _UNAMBIGUOUS_TYPO_RULES: tuple[tuple[re.Pattern[str], str, str], ...] = (
     (re.compile(r"참며함"), "참여함", "철자 오타 ('참며함' → '참여함')"),
     (re.compile(r"참며했"), "참여했", "철자 오타 ('참며했-' → '참여했-')"),
     (re.compile(r"참며율"), "참여율", "철자 오타 ('참며율' → '참여율')"),
-    (re.compile(r"(?<![가-힣])되서(?![가-힣])"), "돼서", "어미 축약 오타 ('되서' → '돼서')"),
     (re.compile(r"안되서(?![가-힣])"), "안 돼서", "어미 축약 오타 ('안되서' → '안 돼서')"),
     (re.compile(r"안되요(?![가-힣])"), "안 돼요", "어미 축약 오타 ('안되요' → '안 돼요')"),
+    (re.compile(r"(?<![가-힣])([가-힣]{0,4})되서(?![가-힣])"), r"\1돼서", "어미 축약 오타 ('-되서' → '-돼서')"),
     (re.compile(r"(?<![가-힣])([가-힣]*?[할갈볼줄올될])께(?![가-힣])"), r"\1게", "어미 표기 오타 ('-ㄹ께' → '-ㄹ게')"),
     (re.compile(r"(?<![가-힣])몇일"), "며칠", "맞춤법 오타 ('몇일' → '며칠')"),
     (re.compile(r"어떻해"), "어떡해", "맞춤법 오타 ('어떻해' → '어떡해')"),
@@ -297,8 +298,6 @@ _UNAMBIGUOUS_TYPO_RULES: tuple[tuple[re.Pattern[str], str, str], ...] = (
     (re.compile(r"(?<![가-힣])반듯히(?![가-힣])"), "반듯이", "부사 표기 오타 ('반듯히' → '반듯이')"),
     (re.compile(r"(?<![가-힣])웬지(?![가-힣])"), "왠지", "맞춤법 오타 ('웬지' → '왠지')"),
     (re.compile(r"(?<![가-힣])왠만"), "웬만", "맞춤법 오타 ('왠만-' → '웬만-')"),
-    (re.compile(r"(?<![가-힣])문안하"), "무난하", "철자 오타 ('문안하-' → '무난하-')"),
-    (re.compile(r"(?<![가-힣])문안한(?![가-힣])"), "무난한", "철자 오타 ('문안한' → '무난한')"),
     (re.compile(r"(?<![가-힣])문안히(?![가-힣])"), "무난히", "철자 오타 ('문안히' → '무난히')"),
 )
 
@@ -369,18 +368,23 @@ def detect_local_korean_grammar_issues(
         loc_label = st_para.location_label if st_para is not None else rec.location
         dup_rank = dup_ranks[p_idx]
 
-        # Track occupied spans from Hancom F8 (to avoid duplicating F8 hits!) + officer protected spans
+        # Track occupied spans from Hancom F8 using VIRTUAL-TEXT coordinates (NEVER orig-offset shifted coords!)
         occupied: list[tuple[int, int]] = []
         for ex in by_para.get(p_idx, []):
-            if ex.char_start >= 0 and ex.char_end > ex.char_start:
-                occupied.append((ex.char_start, ex.char_end))
+            es = ex.virtual_char_start if ex.virtual_char_start >= 0 else ex.char_start
+            ee = ex.virtual_char_end if ex.virtual_char_end > 0 else ex.char_end
+            if es >= 0 and ee > es:
+                occupied.append((es, ee))
 
         officer_spans = find_officer_protected_spans(line_text)
+        club_spans = find_club_protected_spans(line_text, column_role=rec.column_role)
 
         def _is_blocked(s: int, e: int) -> bool:
             if any(_spans_overlap(s, e, os, oe) for os, oe in occupied):
                 return True
             if any(os <= s and e <= oe for os, oe in officer_spans):
+                return True
+            if any(cs <= s and e <= ce for cs, ce in club_spans):
                 return True
             return False
 
@@ -434,7 +438,7 @@ def detect_local_korean_grammar_issues(
             for pat, repl_mid, desc in _DROPPED_SS_RULES:
                 for m in pat.finditer(line_text):
                     full_w = m.group(0)
-                    if full_w in _DROPPED_SS_EXCEPTIONS:
+                    if full_w in _DROPPED_SS_EXCEPTIONS or full_w.startswith(("빼앗", "되빼앗")):
                         continue
                     fixed_w = f"{m.group(1)}{repl_mid}{m.group(3)}"
                     _emit(
@@ -505,15 +509,19 @@ def detect_local_korean_grammar_issues(
                         )
 
         if enable_punctuation_checks:
-            # 4) Invisible Unicode spaces (NBSP / zero-width)
+            # 4) Invisible Unicode spaces (NBSP / zero-width) — clamp 1-char anchor expansion so adjacent matches never block each other!
             for m in _INVISIBLE_SPACE_RE.finditer(line_text):
                 s, e = m.start(), m.end()
                 raw_ch = m.group(0)
+                ls = max(0, s - 1)
+                re_e = min(len(line_text), e + 1)
+                for os_i, oe_i in occupied:
+                    if _spans_overlap(ls, s, os_i, oe_i):
+                        ls = max(ls, min(s, oe_i))
+                    if _spans_overlap(e, re_e, os_i, oe_i):
+                        re_e = min(re_e, max(e, os_i))
+                orig_p = line_text[ls:re_e]
                 if "\u00A0" in raw_ch:
-                    # Replace NBSP with normal single space (expand 1 char left/right for clean anchor)
-                    ls = max(0, s - 1)
-                    re_e = min(len(line_text), e + 1)
-                    orig_p = line_text[ls:re_e]
                     fixed_p = line_text[ls:s] + " " + line_text[e:re_e]
                     _emit(
                         ls,
@@ -526,9 +534,6 @@ def detect_local_korean_grammar_issues(
                         "로컬 연속공백/부호 검사",
                     )
                 else:
-                    ls = max(0, s - 1)
-                    re_e = min(len(line_text), e + 1)
-                    orig_p = line_text[ls:re_e]
                     fixed_p = line_text[ls:s] + line_text[e:re_e]
                     _emit(
                         ls,
@@ -560,10 +565,12 @@ def detect_local_korean_grammar_issues(
             # 6) Duplicate / mistyped punctuation ('..', ',,', '.,', ',.')
             for m in _DUP_PUNCT_RE.finditer(line_text):
                 s, e = m.start(), m.end()
-                # Expand 1 char left so Track Change anchor is crisp
+                raw_dup = m.group(0)
+                # Guard: Korean date list punctuation like '2025.03.01., 2025.04.02.' is valid!
+                if raw_dup == ".," and re.search(r"(?:20\d{2}\.\s*\d{1,2}\.\s*\d{1,2}|\d{1,2}\.\s*\d{1,2})\.$", line_text[: s + 1]):
+                    continue
                 ls = max(0, s - 2)
                 orig_p = line_text[ls:e]
-                raw_dup = m.group(0)
                 repl_punct = "," if raw_dup == ",," else "."
                 fixed_p = line_text[ls:s] + repl_punct
                 _emit(

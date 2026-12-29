@@ -861,9 +861,53 @@ def _append_memo_after_run(
     p_el.insert(idx, memo_run)
 
 
+def iter_document_paragraphs(sec_root: etree._Element) -> list[etree._Element]:
+    """Return document `<hp:p>` elements in deterministic tree order, EXCLUDING `<hp:p>` inside `<hp:fieldBegin>`
+    (such as MEMO bodies). Shared by both `hwpx_parser` and `hwpx_writer` so inserting memos NEVER shifts `para_uid`!
+    """
+    out: list[etree._Element] = []
+
+    def _walk(node: etree._Element) -> None:
+        for ch in node:
+            ln = _localname(ch)
+            if ln == "fieldBegin":
+                continue
+            if ln == "p":
+                out.append(ch)
+            _walk(ch)
+
+    _walk(sec_root)
+    return out
+
+
 def _index_section_paragraphs(sec_root: etree._Element) -> list[etree._Element]:
-    """Return all `<hp:p>` elements in document tree order (matching `para_uid` assigned by hwpx_parser)."""
-    return [el for el in sec_root.iter() if _localname(el) == "p"]
+    """Return all document `<hp:p>` elements in tree order (matching `para_uid` assigned by hwpx_parser)."""
+    return iter_document_paragraphs(sec_root)
+
+
+def _scan_max_inline_ids(sec_roots: dict[str, etree._Element]) -> tuple[int, int]:
+    """Return `(next_inline_mark_id, next_field_id)` safely above all existing IDs in section XMLs."""
+    max_mark_id = 1000
+    max_field_id = 200000
+    for root in sec_roots.values():
+        for el in root.iter():
+            ln = _localname(el)
+            if ln in ("deleteBegin", "deleteEnd", "insertBegin", "insertEnd"):
+                try:
+                    v = int(el.get("Id", "0") or 0)
+                    if v >= max_mark_id:
+                        max_mark_id = v + 10
+                except ValueError:
+                    pass
+            elif ln == "fieldBegin":
+                for attr in ("id", "fieldid"):
+                    try:
+                        v = int(el.get(attr, "0") or 0)
+                        if v >= max_field_id:
+                            max_field_id = v + 10
+                    except ValueError:
+                        pass
+    return max_mark_id, max_field_id
 
 
 def _raw_para_text(p_el: etree._Element) -> str:
@@ -915,14 +959,15 @@ def apply_issues_to_hwpx_xml(
             if norm:
                 para_text_index.setdefault(norm, []).append((sn, uid))
 
-    # Classify checked vs skipped & expand to concrete segment operations
+    # Classify checked vs skipped & expand to concrete segment operations (reset stale actions on re-apply!)
     selected_issues: list[SpellIssue] = []
     for item in issues:
         item.memo_attached = False
         if item.action == IssueAction.WHITELIST_SKIPPED:
             continue
+        item.action = IssueAction.PENDING
         if not item.selected:
-            if item.kind in (IssueKind.STRICT_SPACING, IssueKind.STYLE_ADVISORY):
+            if item.kind in (IssueKind.STRICT_SPACING, IssueKind.STYLE_ADVISORY, IssueKind.REPEATED_TERM):
                 item.action = IssueAction.SPACING_RELAXED_SKIPPED
             else:
                 item.action = IssueAction.USER_SKIPPED
@@ -978,8 +1023,9 @@ def apply_issues_to_hwpx_xml(
         tcs_el, author_id, next_tc_id = _ensure_header_track_change_setup(hdr_root)
     memo_pr_id = _ensure_header_memo_property(hdr_root) if any_memo else "1"
 
-    # [next_tc_id, next_inline_mark_id, next_field_id]
-    id_counter = [next_tc_id, 1000, 200000]
+    # [next_tc_id, next_inline_mark_id, next_field_id] — scanned from existing XML so IDs never collide!
+    next_mark_id, next_field_id = _scan_max_inline_ids(sec_roots)
+    id_counter = [next_tc_id, next_mark_id, next_field_id]
     iso_now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     applied_spans_by_para: dict[tuple[str, int], list[tuple[int, int]]] = {}
@@ -1061,11 +1107,12 @@ def apply_rule_issues_to_hwpx_xml(
     """Mark teacher-checked NEIS guideline/officer/structural issues directly into HWPX as color-coded
     Highlight (MarkPen) + Memo WITHOUT mutating a single character of original text!
     """
+    # Reset stale actions on re-apply so unchecked rules NEVER keep old HIGHLIGHT_MEMO status!
+    for r in rule_issues:
+        r.action = IssueAction.PENDING if (r.selected and r.matched_text) else IssueAction.USER_SKIPPED
+
     selected_rules = [r for r in rule_issues if r.selected and r.matched_text]
     if not selected_rules:
-        for r in rule_issues:
-            if not r.selected and r.action == IssueAction.PENDING:
-                r.action = IssueAction.USER_SKIPPED
         return []
 
     warnings: list[str] = []
@@ -1102,56 +1149,77 @@ def apply_rule_issues_to_hwpx_xml(
             if norm:
                 para_text_index.setdefault(norm, []).append((sn, uid))
 
-    # Avoid field ID collisions with existing memos in section XMLs
-    max_field_id = 300000
-    for root in sec_roots.values():
-        for el in root.iter():
-            if _localname(el) == "fieldBegin":
-                for attr in ("id", "fieldid"):
-                    try:
-                        v = int(el.get(attr, "0") or 0)
-                        if v >= max_field_id:
-                            max_field_id = v + 10
-                    except ValueError:
-                        pass
-
+    # Avoid field ID collisions with existing memos/track-changes in section XMLs
+    next_mark_id, next_field_id = _scan_max_inline_ids(sec_roots)
     memo_pr_id = _ensure_header_memo_property(hdr_root)
-    id_counter = [1, 5000, max_field_id]
+    id_counter = [1, max(5000, next_mark_id), max(300000, next_field_id)]
     iso_now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    # Resolve target paragraphs for each selected rule issue
-    resolved: list[tuple[str, int, LocalRuleIssue]] = []
-    for r in rule_issues:
-        if not r.selected:
-            if r.action == IssueAction.PENDING:
-                r.action = IssueAction.USER_SKIPPED
-            continue
-        sn = r.section_name
-        uid = r.para_uid
+    def _resolve_one_target(
+        sn: str,
+        uid: int,
+        orig_para_text: str,
+        orig_dup_rank: int,
+        needle: str,
+    ) -> tuple[str, int] | None:
+        # 1) Direct para_uid lookup WITH defensive text verification (protects against COM SaveAs reflow!)
         if sn in sec_paras and 0 <= uid < len(sec_paras[sn]):
-            resolved.append((sn, uid, r))
-            continue
-        clean_p = normalize_hwp_token(r.orig_para_text)
+            cand_raw = _raw_para_text(sec_paras[sn][uid])
+            if not needle or needle in cand_raw:
+                return (sn, uid)
+            if orig_para_text and normalize_hwp_token(cand_raw) == normalize_hwp_token(orig_para_text):
+                return (sn, uid)
+        # 2) Exact normalized paragraph text + dup_rank fallback
+        clean_p = normalize_hwp_token(orig_para_text)
         cands = para_text_index.get(clean_p, []) if clean_p else []
         if cands:
-            pick = cands[r.orig_dup_rank] if r.orig_dup_rank < len(cands) else cands[-1]
-            resolved.append((pick[0], pick[1], r))
+            pick = cands[orig_dup_rank] if orig_dup_rank < len(cands) else cands[-1]
+            return pick
+        # 3) Last-resort substring search across sections
+        if needle:
+            for s_name, plist in sec_paras.items():
+                for p_u, p_el in enumerate(plist):
+                    if needle in _raw_para_text(p_el):
+                        return (s_name, p_u)
+        return None
+
+    # Resolve target paragraphs for each selected rule issue (supports multi-segment stitched rules!)
+    resolved: list[tuple[str, int, str, int, LocalRuleIssue]] = []
+    for r in selected_rules:
+        if r.segment_targets:
+            any_t = False
+            for t in r.segment_targets:
+                frag = str(t.get("fragment_text", "") or r.matched_text)
+                if not frag:
+                    continue
+                hit = _resolve_one_target(
+                    str(t.get("section_name", r.section_name)),
+                    int(t.get("para_uid", -1)),
+                    str(t.get("orig_para_text", "")),
+                    int(t.get("orig_dup_rank", 0)),
+                    frag,
+                )
+                if hit is not None:
+                    resolved.append((hit[0], hit[1], frag, int(t.get("char_start", -1)), r))
+                    any_t = True
+            if not any_t:
+                r.action = IssueAction.REPORT_ONLY
             continue
-        found_t: tuple[str, int] | None = None
-        for s_name, plist in sec_paras.items():
-            for p_u, p_el in enumerate(plist):
-                if r.matched_text and r.matched_text in _raw_para_text(p_el):
-                    found_t = (s_name, p_u)
-                    break
-            if found_t is not None:
-                break
-        if found_t is not None:
-            resolved.append((found_t[0], found_t[1], r))
+
+        hit = _resolve_one_target(
+            r.section_name,
+            r.para_uid,
+            r.orig_para_text,
+            r.orig_dup_rank,
+            r.matched_text,
+        )
+        if hit is not None:
+            resolved.append((hit[0], hit[1], r.matched_text, r.char_start, r))
         else:
             r.action = IssueAction.REPORT_ONLY
 
     # Sort descending by char_start per paragraph so right-to-left XML edits never shift earlier offsets!
-    resolved.sort(key=lambda tup: (tup[0], tup[1], -(tup[2].char_start if tup[2].char_start >= 0 else 0)))
+    resolved.sort(key=lambda tup: (tup[0], tup[1], -(tup[3] if tup[3] >= 0 else 0)))
 
     severity_color = {
         RuleSeverity.HIGH: "#FFCDD2",    # Soft rose/red for mandatory NEIS rule violations
@@ -1160,17 +1228,17 @@ def apply_rule_issues_to_hwpx_xml(
     }
 
     applied_spans: dict[tuple[str, int], list[tuple[int, int]]] = {}
+    rule_marked_any: set[int] = set()
     total = len(resolved)
     any_modified = False
 
-    for idx, (sn, uid, r) in enumerate(resolved, start=1):
-        emit(90 + int(4 * idx / max(1, total)), f"기재요령 형광펜+메모 표시 중 ({idx}/{total}): '{r.matched_text}'")
+    for idx, (sn, uid, target_frag, hint_cs, r) in enumerate(resolved, start=1):
+        emit(90 + int(4 * idx / max(1, total)), f"기재요령 형광펜+메모 표시 중 ({idx}/{total}): '{target_frag}'")
         p_el = sec_paras[sn][uid]
         raw_txt = _raw_para_text(p_el)
         used = applied_spans.setdefault((sn, uid), [])
-        span = _locate_span_in_raw_para(raw_txt, r.matched_text, r.char_start, used)
+        span = _locate_span_in_raw_para(raw_txt, target_frag, hint_cs, used)
         if span is None:
-            r.action = IssueAction.REPORT_ONLY
             continue
         s_pos, e_pos = span
         memo_body = (
@@ -1183,7 +1251,7 @@ def apply_rule_issues_to_hwpx_xml(
             p_el=p_el,
             span_start=s_pos,
             span_end=e_pos,
-            orig_word=r.matched_text,
+            orig_word=target_frag,
             replacement="",
             use_track=False,
             memo_text=memo_body,
@@ -1196,8 +1264,12 @@ def apply_rule_issues_to_hwpx_xml(
         )
         if ok:
             used.append((s_pos, e_pos))
-            r.action = IssueAction.HIGHLIGHT_MEMO
+            rule_marked_any.add(id(r))
             any_modified = True
+
+    for r in selected_rules:
+        if id(r) in rule_marked_any:
+            r.action = IssueAction.HIGHLIGHT_MEMO
         else:
             r.action = IssueAction.REPORT_ONLY
 

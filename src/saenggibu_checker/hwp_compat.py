@@ -340,6 +340,14 @@ def scan_hancom_windows(target_pid: int | None) -> HancomWindowScan:
             if not title and cls != "#32770":
                 return True
 
+            # CRITICAL: Hancom 2018~2024 Edu completion popup is a WPF HwndWrapper titled '맞춤법 검사기'
+            # (NOT '#32770'), which would otherwise match SPELL_DIALOG_TITLES ('맞춤법 검사'/'맞춤법')!
+            if "맞춤법 검사기" in title and "맞춤법 검사/교정" not in title:
+                res.popup_hwnd = hwnd
+                res.popup_title = title
+                res.popup_body = read_dialog_body_text(hwnd) if (cls == "#32770" or "Dialog" in cls) else ""
+                return True
+
             if any(t in title for t in SPELL_DIALOG_TITLES):
                 # Distinguish the main spellcheck dialog from a small alert popup titled '맞춤법 검사/교정'
                 body = read_dialog_body_text(hwnd) if cls == "#32770" else ""

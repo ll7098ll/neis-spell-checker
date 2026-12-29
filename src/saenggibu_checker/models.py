@@ -149,6 +149,8 @@ class SpellIssue:
     staged_para_dup_rank: int = 0  # 0-based rank among identical staged paragraph lines in document
     char_start: int = -1  # Exact start char offset inside staged/original line
     char_end: int = -1  # Exact end char offset inside staged/original line
+    virtual_char_start: int = -1  # Exact start offset inside StitchedParagraph.virtual_text (preserved after resolution!)
+    virtual_char_end: int = -1  # Exact end offset inside StitchedParagraph.virtual_text (preserved after resolution!)
     hwp_pos: tuple[int, int, int] = (0, 0, 0)  # (list_id, para_id, end_pos) in scan document
     student_hint: str = ""
     memo_attached: bool = False

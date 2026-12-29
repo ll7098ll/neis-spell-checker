@@ -180,8 +180,8 @@ class AppSettings:
                 for k, v in raw_cats.items()
                 if isinstance(v, list)
             }
-            for dk, dv in DEFAULT_FORBIDDEN_CATEGORIES.items():
-                cats.setdefault(dk, list(dv))
+        elif isinstance(raw_cats, dict) and "forbidden_categories" in data:
+            cats = {}
         else:
             cats = copy.deepcopy(DEFAULT_FORBIDDEN_CATEGORIES)
 

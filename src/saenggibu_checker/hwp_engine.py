@@ -68,6 +68,7 @@ from saenggibu_checker.spacing_filter import (
     detect_extra_obvious_spacing_issues,
     mark_document_repeated_terms,
     match_neis_system_exclusion,
+    sanitize_obvious_spacing_suggestions,
 )
 from saenggibu_checker.table_stitcher import resolve_issue_on_stitched_paragraph
 from saenggibu_checker.whitelist import (
@@ -652,7 +653,7 @@ class HancomSpellEngine:
             return ""
         self._hwp.HAction.Run("MoveParaBegin")
         self._hwp.HAction.Run("MoveSelParaEnd")
-        txt = normalize_hwp_token(self._safe_saveblock())
+        txt = normalize_hwp_token(self._safe_saveblock().replace("\t", " "))
         self._hwp.HAction.Run("Cancel")
         return txt
 
@@ -1159,6 +1160,8 @@ class HancomSpellEngine:
                     para_text=para_text,
                     char_start=char_s,
                     char_end=char_e,
+                    exclude_volunteer=options.exclude_volunteer_all,
+                    exclude_club_names=options.exclude_club_names,
                 )
                 is_wl, wl_reason = (
                     (True, neis_reason)
@@ -1212,6 +1215,9 @@ class HancomSpellEngine:
                         _, _, full_suggs, _, _, _ = adapter.read_fields(read_help=False, read_list=True)
                         if full_suggs:
                             suggestions = full_suggs
+                    suggestions = sanitize_obvious_spacing_suggestions(
+                        display_word, suggestions, kind, options.spacing_policy
+                    )
                     issue_idx += 1
                     raw_item = SpellIssue(
                         index=issue_idx,
@@ -1288,7 +1294,12 @@ class HancomSpellEngine:
             for rec in cell_records:
                 if rec.is_system_cell:
                     continue
-                cleaned = strip_neis_system_lines(rec.text)
+                cleaned = strip_neis_system_lines(
+                    rec.text,
+                    exclude_volunteer=options.exclude_volunteer_all,
+                    exclude_club_names=options.exclude_club_names,
+                    column_role=rec.column_role,
+                )
                 if not cleaned:
                     continue
                 for line in cleaned.splitlines():
@@ -1372,6 +1383,9 @@ class HancomSpellEngine:
                     )
                 with HancomSpellEngine(stealth=self._stealth) as sub_eng:
                     sub_pids = sub_eng.all_tracked_pids()
+                    # Guard: if COM reused an existing process (no distinct target_pid), NEVER run parallel UIA!
+                    if sub_eng._target_pid is None or sub_eng._target_pid == self._target_pid:
+                        return None
                     self._register_child_pids(sub_pids)
                     try:
                         return sub_eng.scan_staged_entries(
@@ -1410,6 +1424,20 @@ class HancomSpellEngine:
                 for fut, wi in futs.items():
                     results_by_w[wi] = fut.result()
 
+            # Sequential fallback on `self` for any chunk whose sub-worker lacked an isolated Hwp.exe PID
+            for wi in range(1, worker_count):
+                if results_by_w[wi] is None and not (cancel_event is not None and cancel_event.is_set()):
+                    results_by_w[wi] = self.scan_staged_entries(
+                        staged_entries=chunks[wi],
+                        options=options,
+                        whitelist=whitelist,
+                        progress_cb=progress_cb,
+                        cancel_event=cancel_event,
+                        chunk_offset=chunk_offsets[wi],
+                        chunk_dup_ranks=chunk_ranks[wi],
+                        stitched_slice=(chunk_stitched[wi] if stitched_paragraphs is not None else None),
+                    )
+
             issues = []
             warnings = []
             was_cancelled = False
@@ -1430,6 +1458,8 @@ class HancomSpellEngine:
                 start_index=len(issues),
                 staged_entries=staged_entries if stitched_paragraphs is None else None,
                 stitched_paragraphs=stitched_paragraphs,
+                exclude_volunteer=options.exclude_volunteer_all,
+                exclude_club_names=options.exclude_club_names,
             )
             issues.extend(extra_spacing)
             if options.check_korean_grammar_local or options.check_punctuation_integrity:
@@ -1487,8 +1517,9 @@ class HancomSpellEngine:
             item.memo_attached = False
             if item.action == IssueAction.WHITELIST_SKIPPED:
                 continue
+            item.action = IssueAction.PENDING
             if not item.selected:
-                if item.kind in (IssueKind.STRICT_SPACING, IssueKind.STYLE_ADVISORY):
+                if item.kind in (IssueKind.STRICT_SPACING, IssueKind.STYLE_ADVISORY, IssueKind.REPEATED_TERM):
                     item.action = IssueAction.SPACING_RELAXED_SKIPPED
                 else:
                     item.action = IssueAction.USER_SKIPPED

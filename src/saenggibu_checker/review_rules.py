@@ -32,7 +32,10 @@ from saenggibu_checker.models import (
     RuleSeverity,
     StitchedParagraph,
 )
-from saenggibu_checker.neis_filter import strip_neis_system_lines
+from saenggibu_checker.neis_filter import (
+    detect_area_tag_in_line,
+    strip_neis_system_lines,
+)
 from saenggibu_checker.officer_checker import (
     analyze_officer_records,
     find_officer_protected_spans,
@@ -100,8 +103,12 @@ FORBIDDEN_FALSE_POSITIVE_COMPOUNDS: dict[str, tuple[str, ...]] = {
     "판사": ("비판사", "심판사"),
 }
 
-# Korean right-boundary helper: matches end-of-word OR common attached Korean postposition (은/는/이/가/을/를/와/과/에/의/로/도/만/께서...)
-_KO_END = r"(?=$|[^가-힣]|(?:께서|에서|으로|에게|한테|부터|까지|처럼|보다|이나|이며|이고|이라|이랑|하고|와는|과는|은|는|이|가|을|를|와|과|의|에|로|도|만))"
+# Korean right-boundary helper: matches end-of-word OR common attached Korean postposition ending at a word boundary!
+_KO_END = (
+    r"(?=$|[^가-힣]|(?:에서는|에서도|으로는|에게는|로부터|이라는|이라고|에게서"
+    r"|께서|에서|으로|에게|한테|부터|까지|처럼|보다|이나|이며|이고|이라|이랑|하고|와는|과는"
+    r"|은|는|이|가|을|를|와|과|의|에|로|도|만|께)(?![가-힣]))"
+)
 
 # ======================================================================
 # Built-in Structural Forbidden Patterns (Zero User Dictionary Required!)
@@ -128,12 +135,14 @@ _NON_UNIV_DAE = {"세대", "시대", "초대", "기대", "거대", "막대", "�
 
 # External Institution / Venue / Corporation structural suffix patterns
 _GENERIC_INST_PREFIXES = {
-    "학교", "교내", "학급", "우리", "여러", "지역", "인근", "주변", "다양한", "각종", "관련", "해당",
+    "학교", "교내", "학급", "교실", "우리", "여러", "지역", "인근", "주변", "다양한", "각종", "관련", "해당",
     "가상", "미래", "온라인", "디지털", "작은", "어린이", "청소년", "학생", "생태", "역사", "자연",
     "미술", "과학", "생활", "진로", "문화", "예술", "환경", "안전", "건강", "독서", "수학", "영어",
     "국어", "사회", "음악", "체육", "마을", "동네", "공공", "전통", "현대", "민속", "세계", "우주",
     "곤충", "공룡", "바다", "해양", "동물", "식물", "화석", "천문", "로봇", "코딩", "창의", "탐구",
     "모의", "미니", "사이버", "스마트", "에코", "그린", "힐링", "행복", "꿈", "희망",
+    "도로", "건축", "토목", "건설", "보수", "방음", "인테리어", "중앙", "시중", "저축", "칭찬",
+    "시간", "생명", "종자", "혈액", "기후", "동화", "감정", "추억", "산업", "염색", "종이", "원단",
 }
 _INST_SUFFIX_RE = re.compile(
     rf"(?<![가-힣A-Za-z0-9])([가-힣A-Za-z0-9]{{2,12}})(박물관|미술관|과학관|기념관|체험관|전시관|아트센터|문화센터|복지관|청소년수련관|연구소|연구원|재단|협회|학회|연맹|공사|공단|진흥원|은행|신문사|방송국|출판사|주식회사){_KO_END}"
@@ -153,12 +162,13 @@ _INTL_ORG_EN_RE = re.compile(
 )
 
 # Awards, rankings, competitions, certifications & private education
+# Strict Hangul word boundaries prevent false positives on everyday words like 활동상/임금상승/성장원리/영상장비/검은상자/수상가옥!
 _AWARD_COMPETITION_RE = re.compile(
-    r"(?:"
+    rf"(?:"
     r"제?\d+회\s*[가-힣A-Za-z0-9·\s]{1,14}(?:대회|경시대회|경시|올림피아드|콩쿠르|공모전)"
     r"|(?:전국|교외|외부|국제|시·?도|광역)\s*[가-힣\s]{0,12}(?:대회|경시대회|올림피아드|콩쿠르|공모전)"
     r"|(?<!\d)[1-3](?:등|위)(?:\s*(?:을|를|에|으로|수상|입상|차지|기록|달성|획득))"
-    r"|(?:최우수상|우수상|장려상|금상|은상|동상|특별상|입선|장원|교외상|표창장?|메달|상장|대상\s*수상|대회\s*수상|수상|입상)"
+    rf"|(?<![가-힣])(?:최우수상|우수상|장려상|금상|은상|동상|특별상|입선|장원|교외상|표창장?|메달|상장|대상\s*수상|대회\s*수상|(?:수상|입상)(?:함|했|하였|하여|하고|하)?){_KO_END}"
     r")"
 )
 _CERT_PRIV_KO_RE = re.compile(
@@ -245,6 +255,8 @@ _POSITIVE_RESOLUTION_RE = re.compile(
     r"|잘\s*다스리|잘\s*조절|겪는\s*친구|어려워하는\s*친구|어려움을\s*도|어려움을\s*돕|부족함을\s*스스로|부족한\s*부분을\s*스스로"
     r"|갈등을\s*(?:중재|조정|대화로|원만|해결)|갈등\s*상황에서도|위축되지\s*않|불안을\s*덜어)"
 )
+# Clause boundary splitters so a positive first clause ('포기하지 않고 노력하나') NEVER hides a negative second clause!
+_CLAUSE_SPLIT_RE = re.compile(r"(?:[,;]|(?<=[가-힣])(?:으나|지만|이나|하나|는데|지만서도)\s+|\s+(?:하지만|그러나|반면|반면에)\s+)")
 
 # ======================================================================
 # Perspective (1st/2nd Person), Reduplication & Invalid Dates
@@ -282,15 +294,24 @@ def compute_neis_bytes(text: str) -> int:
 
 
 def _byte_limit_for_record(rec: CellRecord, school_level: str) -> tuple[int, str] | None:
-    """Return `(max_bytes, domain_label)` for known NEIS narrative columns, or None if unknown."""
+    """Return `(max_bytes, domain_label)` for known NEIS narrative columns (handles merged creative columns!)."""
     role = re.sub(r"\s+", "", rec.column_role or "")
     if not role or role in ("본문", "메타", "헤더"):
         return None
-    if "진로" in role:
+
+    has_jayul = "자율" in role
+    has_club = "동아리" in role
+    has_jinro = "진로" in role
+    domain_cnt = int(has_jayul) + int(has_club) + int(has_jinro)
+    if domain_cnt >= 2:
+        total_lim = (1500 if has_jayul else 0) + (1500 if has_club else 0) + (2100 if has_jinro else 0)
+        parts = [lbl for flag, lbl in ((has_jayul, "자율·자치"), (has_club, "동아리"), (has_jinro, "진로")) if flag]
+        return total_lim, f"{'/'.join(parts)}(통합)"
+    if has_jinro:
         return 2100, "진로활동"
-    if "자율" in role:
+    if has_jayul:
         return 1500, "자율·자치활동"
-    if "동아리" in role:
+    if has_club:
         return 1500, "동아리활동"
     if any(k in role for k in ("행동특성", "종합의견", "행특")):
         return 1500, "행동특성 및 종합의견"
@@ -300,6 +321,63 @@ def _byte_limit_for_record(rec: CellRecord, school_level: str) -> tuple[int, str
             return 3000, "교과학습발달상황(초등 통합)"
         return 1500, "교과학습발달상황(세특)"
     return None
+
+
+def _check_neis_byte_limits(
+    rec: CellRecord,
+    clean_text: str,
+    school_level: str,
+    *,
+    exclude_volunteer: bool = True,
+    exclude_club_names: bool = True,
+) -> list[tuple[int, int, str]]:
+    """Return `[(actual_bytes, max_bytes, domain_label), ...]` for any NEIS byte-limit overflow.
+
+    For merged creative-activity cells containing explicit area tags (`(자율·자치활동)`, `(동아리활동)`, `(진로활동)`),
+    splits and checks each domain against its official individual limit (1500B / 1500B / 2100B).
+    Otherwise checks `clean_text` against the combined column limit!
+    """
+    raw_lines = (rec.text or "").splitlines()
+    buckets: dict[str, list[str]] = {}
+    cur_area = ""
+    found_areas: set[str] = set()
+    for ln in raw_lines:
+        area = detect_area_tag_in_line(ln)
+        if area in ("자율", "동아리", "진로"):
+            cur_area = area
+            found_areas.add(area)
+        elif area == "봉사":
+            cur_area = "봉사"
+            continue
+        if cur_area in ("자율", "동아리", "진로"):
+            buckets.setdefault(cur_area, []).append(ln)
+
+    if len(found_areas) >= 2:
+        area_limits = {"자율": (1500, "자율·자치활동"), "동아리": (1500, "동아리활동"), "진로": (2100, "진로활동")}
+        overflows: list[tuple[int, int, str]] = []
+        for area_k in ("자율", "동아리", "진로"):
+            if area_k not in buckets:
+                continue
+            cleaned_part = strip_neis_system_lines(
+                "\n".join(buckets[area_k]),
+                exclude_volunteer=exclude_volunteer,
+                exclude_club_names=exclude_club_names,
+                column_role="동아리활동" if area_k == "동아리" else area_k,
+            )
+            max_b, dom_label = area_limits[area_k]
+            actual_b = compute_neis_bytes(cleaned_part)
+            if actual_b > max_b:
+                overflows.append((actual_b, max_b, dom_label))
+        return overflows
+
+    lim_info = _byte_limit_for_record(rec, school_level)
+    if lim_info is None:
+        return []
+    max_b, dom_label = lim_info
+    actual_b = compute_neis_bytes(clean_text)
+    if actual_b > max_b:
+        return [(actual_b, max_b, dom_label)]
+    return []
 
 
 def _is_inside_edu_institution(text: str, start: int, end: int) -> bool:
@@ -366,34 +444,49 @@ def _resolve_rule_coords(
     rec: CellRecord,
     stitched_by_rec: dict[int, list[StitchedParagraph]],
     matched_text: str,
-) -> tuple[str, int, str, int, int, int]:
-    """Map a matched rule snippet back to exact original HWPX `(section_name, para_uid, orig_para, dup_rank, s, e)`."""
+) -> tuple[str, int, str, int, int, int, list[dict]]:
+    """Map a matched rule snippet back to exact original HWPX coords + multi-segment targets when boundary-straddling."""
     if not matched_text:
-        return rec.section_name, (rec.para_uids[0] if rec.para_uids else -1), "", 0, -1, -1
+        return rec.section_name, (rec.para_uids[0] if rec.para_uids else -1), "", 0, -1, -1, []
 
     for sp in stitched_by_rec.get(id(rec), []):
         idx = sp.virtual_text.find(matched_text)
         if idx >= 0 and sp.segments:
             end = idx + len(matched_text)
+            seg_targets: list[dict] = []
             for seg in sp.segments:
-                if seg.virtual_start <= idx < seg.virtual_end:
-                    o_s = seg.orig_offset + (idx - seg.virtual_start)
-                    o_e = seg.orig_offset + (min(end, seg.virtual_end) - seg.virtual_start)
-                    return (
-                        seg.section_name,
-                        seg.para_uid,
-                        seg.orig_para_text,
-                        seg.orig_dup_rank,
-                        o_s,
-                        o_e,
-                    )
+                ov_s = max(idx, seg.virtual_start)
+                ov_e = min(end, seg.virtual_end)
+                if ov_s < ov_e:
+                    o_s = seg.orig_offset + (ov_s - seg.virtual_start)
+                    o_e = seg.orig_offset + (ov_e - seg.virtual_start)
+                    seg_targets.append({
+                        "section_name": seg.section_name,
+                        "para_uid": seg.para_uid,
+                        "orig_para_text": seg.orig_para_text,
+                        "orig_dup_rank": seg.orig_dup_rank,
+                        "char_start": o_s,
+                        "char_end": o_e,
+                        "fragment_text": sp.virtual_text[ov_s:ov_e],
+                    })
+            if seg_targets:
+                t0 = seg_targets[0]
+                return (
+                    t0["section_name"],
+                    t0["para_uid"],
+                    t0["orig_para_text"],
+                    t0["orig_dup_rank"],
+                    t0["char_start"],
+                    t0["char_end"],
+                    seg_targets if len(seg_targets) > 1 else [],
+                )
 
     for p_txt, p_uid in zip(rec.paragraphs, rec.para_uids):
         idx = p_txt.find(matched_text)
         if idx >= 0:
-            return rec.section_name, p_uid, p_txt, 0, idx, idx + len(matched_text)
+            return rec.section_name, p_uid, p_txt, 0, idx, idx + len(matched_text), []
 
-    return rec.section_name, (rec.para_uids[0] if rec.para_uids else -1), "", 0, -1, -1
+    return rec.section_name, (rec.para_uids[0] if rec.para_uids else -1), "", 0, -1, -1, []
 
 
 def _detect_pattern_forbidden(
@@ -514,10 +607,28 @@ def _detect_pattern_forbidden(
         if sent_base < 0:
             continue
         for fm in f_matches:
+            fam_w = fm.group(1)
+            fam_after = sent[fm.end(): fm.end() + 12]
+            # Guard: school parent events ('학부모 공개수업', '학부모 총회', '학부모 상담') are NOT socio-economic status leaks!
+            if fam_w == "학부모" and re.match(r"^\s*(?:공개\s*수업|총회|상담|참여|초청|교육|연수|모임|회)", fam_after):
+                continue
             for om in o_matches:
                 if abs(fm.start() - om.start()) <= 32:
                     occ_w = om.group(1)
                     if _is_false_positive_compound(sent, occ_w, om.start(), om.end()):
+                        continue
+                    occ_before = sent[max(0, om.start() - 8): om.start()]
+                    occ_after = sent[om.end(): om.end() + 12]
+                    # Guard: student's own school officer role ('학급 임원', '전교 임원')
+                    if occ_w == "임원" and re.search(r"(?:학급|전교|학년|학생|자치회|어린이회)\s*$", occ_before):
+                        continue
+                    # Guard: career/field experience ('직장 체험', '법원 견학/역할')
+                    if occ_w == "직장" and re.match(r"^\s*(?:체험|탐방|견학|예절)", occ_after):
+                        continue
+                    if occ_w == "법원" and re.match(r"^\s*(?:의\s*역할|역할|견학|모의|재판)", occ_after):
+                        continue
+                    # Guard: medical visit / hospitalization ('병원에 입원/진료/계실 때')
+                    if occ_w == "병원" and re.match(r"^(?:에|에서|을)?\s*(?:입원|진료|치료|방문|계실|계신|가서|갔|다녀)", occ_after):
                         continue
                     s_pos = sent_base + min(fm.start(), om.start())
                     e_pos = sent_base + max(fm.end(), om.end())
@@ -640,6 +751,7 @@ def run_comprehensive_review_rules(
             rec.text,
             exclude_volunteer=exclude_volunteer_all,
             exclude_club_names=exclude_club_names,
+            column_role=rec.column_role,
         )
         if not clean_text:
             continue
@@ -655,7 +767,7 @@ def run_comprehensive_review_rules(
             severity: RuleSeverity,
             default_selected: bool | None = None,
         ) -> None:
-            sn, uid, orig_p, dup_r, cs, ce = _resolve_rule_coords(rec, stitched_by_rec, matched_text)
+            sn, uid, orig_p, dup_r, cs, ce, seg_targets = _resolve_rule_coords(rec, stitched_by_rec, matched_text)
             issues.append(
                 LocalRuleIssue(
                     rule_type=rule_type,
@@ -672,6 +784,7 @@ def run_comprehensive_review_rules(
                     orig_dup_rank=dup_r,
                     char_start=cs,
                     char_end=ce,
+                    segment_targets=seg_targets,
                 )
             )
 
@@ -806,37 +919,39 @@ def run_comprehensive_review_rules(
                 )
 
         # --------------------------------------------------------------
-        # Rule F: [행동특성 및 종합의견] Negative Behavior Polarity & 누가기록 확인
+        # Rule F: [행동특성 및 종합의견] Negative Behavior Polarity & 누가기록 확인 (Clause-Aware!)
         # --------------------------------------------------------------
         if check_negative_behavior and _is_behavior_column(rec):
             reported_neg: set[str] = set()
             for sent in sentences:
-                # Positive-resolution / negation guard! (e.g. '산만하지 않고', '갈등을 원만히 해결함', '불안을 극복함')
-                if _POSITIVE_RESOLUTION_RE.search(sent):
-                    continue
-                for pat in _NEG_BEHAVIOR_PATTERNS:
-                    for m in pat.finditer(sent):
-                        kw = m.group(0).strip()
-                        if kw and kw not in reported_neg:
-                            reported_neg.add(kw)
+                # Evaluate positive-resolution / negation PER CLAUSE so a positive first clause
+                # ('포기하지 않고 끝까지 노력하나') NEVER masks a negative second clause ('감정 조절에 어려움이 있어 지도가 필요함')!
+                clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(sent) if c.strip()] or [sent]
+                for clause in clauses:
+                    if _POSITIVE_RESOLUTION_RE.search(clause):
+                        continue
+                    for pat in _NEG_BEHAVIOR_PATTERNS:
+                        for m in pat.finditer(clause):
+                            kw = m.group(0).strip()
+                            if kw and kw not in reported_neg:
+                                reported_neg.add(kw)
+                                _emit_rule(
+                                    "누가기록 확인",
+                                    kw,
+                                    sent[:80],
+                                    "[행동특성 및 종합의견] 부정적 행동특성 입력 시 누가기록이 필수입니다. 누가기록 작성 여부를 확인하세요.",
+                                    RuleSeverity.MEDIUM,
+                                )
+                    for nw in extra_neg:
+                        if nw in clause and nw not in reported_neg:
+                            reported_neg.add(nw)
                             _emit_rule(
                                 "누가기록 확인",
-                                kw,
+                                nw,
                                 sent[:80],
                                 "[행동특성 및 종합의견] 부정적 행동특성 입력 시 누가기록이 필수입니다. 누가기록 작성 여부를 확인하세요.",
                                 RuleSeverity.MEDIUM,
                             )
-                # Optional caller-supplied extra negative keywords (still respects positive-resolution guard!)
-                for nw in extra_neg:
-                    if nw in sent and nw not in reported_neg:
-                        reported_neg.add(nw)
-                        _emit_rule(
-                            "누가기록 확인",
-                            nw,
-                            sent[:80],
-                            "[행동특성 및 종합의견] 부정적 행동특성 입력 시 누가기록이 필수입니다. 누가기록 작성 여부를 확인하세요.",
-                            RuleSeverity.MEDIUM,
-                        )
 
         # --------------------------------------------------------------
         # Rule G: Bracket & Quote Pair Integrity (괄호·따옴표 짝 불일치)
@@ -856,24 +971,37 @@ def run_comprehensive_review_rules(
                         f"{label}의 열림({cnt_op}개)과 닫힘({cnt_cl}개) 짝이 맞지 않습니다.",
                         RuleSeverity.HIGH,
                     )
+            cnt_dq = clean_text.count('"')
+            if cnt_dq % 2 != 0:
+                idx_dq = clean_text.rfind('"')
+                ctx_s, ctx_e = max(0, idx_dq - 16), min(len(clean_text), idx_dq + 18)
+                _emit_rule(
+                    "괄호·따옴표 짝",
+                    clean_text[max(0, idx_dq - 4): min(len(clean_text), idx_dq + 5)],
+                    clean_text[ctx_s:ctx_e],
+                    f'큰따옴표("")가 홀수({cnt_dq}개)로 입력되어 짝이 맞지 않습니다.',
+                    RuleSeverity.HIGH,
+                )
 
         # --------------------------------------------------------------
-        # Rule H: NEIS UTF-8 Byte Limit Check (나이스 바이트 초과)
+        # Rule H: NEIS UTF-8 Byte Limit Check (나이스 바이트 초과 — 영역별 분리/통합 지원)
         # --------------------------------------------------------------
         if check_byte_limit:
-            lim_info = _byte_limit_for_record(rec, school_level)
-            if lim_info is not None:
-                max_b, dom_label = lim_info
-                actual_b = compute_neis_bytes(rec.text)
-                if actual_b > max_b:
-                    _emit_rule(
-                        "바이트 초과",
-                        f"{actual_b}B / {max_b}B",
-                        clean_text[:60],
-                        f"{dom_label} 나이스 입력 한도({max_b}바이트)를 {actual_b - max_b}바이트 초과했습니다.",
-                        RuleSeverity.HIGH,
-                        default_selected=False,  # Informational cell-level warning (no single word span to highlight)
-                    )
+            for actual_b, max_b, dom_label in _check_neis_byte_limits(
+                rec,
+                clean_text,
+                school_level,
+                exclude_volunteer=exclude_volunteer_all,
+                exclude_club_names=exclude_club_names,
+            ):
+                _emit_rule(
+                    "바이트 초과",
+                    f"{actual_b}B / {max_b}B",
+                    clean_text[:60],
+                    f"{dom_label} 나이스 입력 한도({max_b}바이트)를 {actual_b - max_b}바이트 초과했습니다.",
+                    RuleSeverity.HIGH,
+                    default_selected=False,
+                )
 
         # --------------------------------------------------------------
         # Rule I: Intra-cell Duplicates & Cross-student Copy-Paste Collection
@@ -933,7 +1061,8 @@ def run_comprehensive_review_rules(
             s, e = m.start(), m.end()
             if _inside_any_span(s, e, officer_spans):
                 continue
-            y_val = int(m.group("y")) if m.group("y") else 2025
+            # Use leap year (2024) when year is omitted so valid '2월 29일' NEVER false-positives!
+            y_val = int(m.group("y")) if m.group("y") else 2024
             m_val = int(m.group("m"))
             d_val = int(m.group("d"))
             try:
@@ -955,7 +1084,7 @@ def run_comprehensive_review_rules(
             if 2 <= len(distinct_students) <= 3:
                 names_str = ", ".join(distinct_students)
                 for rec, orig_sent in entries:
-                    sn, uid, orig_p, dup_r, cs, ce = _resolve_rule_coords(rec, stitched_by_rec, orig_sent[:28])
+                    sn, uid, orig_p, dup_r, cs, ce, seg_targets = _resolve_rule_coords(rec, stitched_by_rec, orig_sent[:28])
                     issues.append(
                         LocalRuleIssue(
                             rule_type="중복 표현",
@@ -972,6 +1101,7 @@ def run_comprehensive_review_rules(
                             orig_dup_rank=dup_r,
                             char_start=cs,
                             char_end=ce,
+                            segment_targets=seg_targets,
                         )
                     )
 

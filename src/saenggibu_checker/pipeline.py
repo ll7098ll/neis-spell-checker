@@ -326,6 +326,8 @@ def scan_document_pipeline(
                 existing_issues=[],
                 start_index=0,
                 stitched_paragraphs=stitched_doc.staged_paragraphs,
+                exclude_volunteer=opts.exclude_volunteer_all,
+                exclude_club_names=opts.exclude_club_names,
             )
             local_grammar = detect_local_korean_grammar_issues(
                 cell_records,
@@ -469,6 +471,11 @@ def apply_scan_result(
                 progress_cb=progress_cb,
             )
         )
+    elif scan.local_rule_issues:
+        from saenggibu_checker.models import IssueAction
+
+        for r in scan.local_rule_issues:
+            r.action = IssueAction.USER_SKIPPED
 
     emit(95, "결과 HWPX 무결성(ZIP/XML) 고속 검증 중...")
     if not verify_hwpx_integrity_fast(out_hwpx):

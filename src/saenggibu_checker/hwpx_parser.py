@@ -18,6 +18,7 @@ import zipfile
 from pathlib import Path
 from lxml import etree
 
+from saenggibu_checker.hwpx_writer import iter_document_paragraphs
 from saenggibu_checker.models import CellRecord, LocalRuleIssue
 from saenggibu_checker.neis_filter import (
     NEIS_CLUB_INLINE_RE,
@@ -36,11 +37,29 @@ from saenggibu_checker.review_rules import (
     is_nominal_ending_sentence,
     run_comprehensive_review_rules,
 )
-from saenggibu_checker.whitelist import normalize_hwp_token
+from saenggibu_checker.whitelist import compose_compat_jamo_to_hangul, normalize_hwp_token
 
 NAME_HEADER_KEYWORDS = ("성명", "이름", "학생명", "학생성명", "학생이름", "항목성명")
 
-KOREAN_NAME_RE = re.compile(r"^[가-힣]{2,4}$")
+KOREAN_NAME_RE = re.compile(r"^[가-힣]{2,8}$")
+FOREIGN_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z.\-\s]{1,28}[A-Za-z]$")
+
+
+def _extract_valid_student_name(raw_cell_text: str) -> str:
+    """Extract normalized student name supporting 2~8 char Korean/multicultural names, `(전입/전출)` tags & foreign names."""
+    if not raw_cell_text or not raw_cell_text.strip():
+        return ""
+    # Strip status annotations like '(전입)', '(전출)', '(1)'
+    base = re.sub(r"\([^)]*\)", "", raw_cell_text).strip()
+    if not base:
+        return ""
+    compact = re.sub(r"\s+", "", base)
+    if KOREAN_NAME_RE.match(compact) and compact not in NON_NAME_WORDS:
+        return compact
+    norm_foreign = re.sub(r"\s+", " ", base).strip()
+    if FOREIGN_NAME_RE.match(norm_foreign) and len(norm_foreign.split()) <= 4:
+        return norm_foreign
+    return ""
 NON_NAME_WORDS = {
     "성명", "이름", "학년", "번호", "비고", "합계", "평균", "계", "소계", "항목", "항목성명",
     "남자", "여자", "전체", "국어", "수학", "영어", "사회", "과학", "도덕",
@@ -129,7 +148,7 @@ def has_existing_track_changes(hwpx_path: Path) -> bool:
 
 
 def _extract_paragraph_text_raw(p: etree._Element) -> str:
-    """Extract raw active text from a single <hp:p> preserving leading/trailing whitespace."""
+    """Extract raw active text from a single <hp:p> preserving leading/trailing whitespace and <hp:lineBreak/>."""
     t_parts: list[str] = []
     in_delete = False
     for run in p:
@@ -145,12 +164,25 @@ def _extract_paragraph_text_raw(p: etree._Element) -> str:
                         in_delete = True
                     elif slname == "deleteEnd":
                         in_delete = False
-                    elif slname in ("tab", "lineBreak"):
+                    elif slname == "tab":
                         if not in_delete:
                             t_parts.append(" ")
+                    elif slname == "lineBreak":
+                        if not in_delete:
+                            t_parts.append("\n")
                     if sub.tail and not in_delete:
                         t_parts.append(sub.tail)
     return "".join(t_parts).replace("\r", "")
+
+
+def _normalize_para_keep_linebreaks(raw: str) -> str:
+    """Normalize compat jamo + NFC while keeping internal `\\n` from `<hp:lineBreak/>` (exact 1-char length)."""
+    if not raw:
+        return ""
+    import unicodedata
+
+    cleaned = compose_compat_jamo_to_hangul(raw.replace("\r", ""))
+    return unicodedata.normalize("NFC", cleaned).strip()
 
 
 def _extract_paragraph_text(p: etree._Element) -> str:
@@ -171,7 +203,7 @@ def _extract_direct_paragraphs_detailed(
         if _localname(p) != "p":
             continue
         raw = _extract_paragraph_text_raw(p)
-        line = normalize_hwp_token(raw)
+        line = _normalize_para_keep_linebreaks(raw)
         if line:
             lines.append(line)
             uids.append(p_uid_map.get(p, -1) if p_uid_map is not None else -1)
@@ -201,9 +233,9 @@ def _is_header_like_row(row_cells: list[tuple[int, int, int, int, str]]) -> bool
             or any(
                 kw in compact
                 for kw in (
-                    "번호", "성명", "항목성명", "교과학습", "창의적체험", "행동특성",
+                    "번호", "성명", "이름", "항목성명", "교과학습", "창의적체험", "행동특성",
                     "출결상황", "수업일수", "결석일수", "지각", "조퇴",
-                    "특기사항", "자율·자치", "세부능력", "비고", "과목", "영역",
+                    "특기사항", "자율·자치", "자율", "동아리", "진로", "세부능력", "비고", "과목", "영역",
                 )
             )
         ):
@@ -251,17 +283,16 @@ def parse_hwpx_structure(
             n for n in zf.namelist() if re.match(r"^Contents/section\d+\.xml$", n, re.IGNORECASE)
         )
         table_counter = 0
+        prev_table_schema: dict | None = None
 
         for sec_name in section_files:
             sec_root = etree.fromstring(zf.read(sec_name))
 
-            # Assign deterministic 0-based para_uid matching hwpx_writer._index_section_paragraphs()
-            p_uid_map: dict[etree._Element, int] = {}
-            uid_seq = 0
-            for el in sec_root.iter():
-                if _localname(el) == "p":
-                    p_uid_map[el] = uid_seq
-                    uid_seq += 1
+            # Assign deterministic 0-based para_uid matching hwpx_writer.iter_document_paragraphs()
+            # (excludes <hp:p> inside <hp:fieldBegin> memos so memo insertion NEVER shifts para_uid!)
+            p_uid_map: dict[etree._Element, int] = {
+                el: uid_seq for uid_seq, el in enumerate(iter_document_paragraphs(sec_root))
+            }
 
             # 1) Body paragraphs outside tables
             p_idx = 0
@@ -269,7 +300,7 @@ def parse_hwpx_structure(
                 if _localname(p) != "p":
                     continue
                 raw = _extract_paragraph_text_raw(p)
-                txt = normalize_hwp_token(raw)
+                txt = _normalize_para_keep_linebreaks(raw)
                 if txt:
                     is_sys = is_neis_system_line(
                         txt,
@@ -361,8 +392,14 @@ def parse_hwpx_structure(
                 club_name_cols: set[int] = set()
                 sub_key_cols: set[int] = set()
                 col_role_map: dict[int, str] = {}
+                col_kind_map: dict[int, str] = {}
                 system_cols: set[int] = set()
                 all_compact_headers: list[str] = []
+
+                tbl_col_cnt = max(
+                    (max((ca + cs for _ra, ca, _rs, cs, *_ in row), default=0) for row in parsed_rows),
+                    default=0,
+                )
 
                 for r_idx, row_cells in enumerate(parsed_rows):
                     basic_cells = [(ra, ca, rs, cs, txt) for ra, ca, rs, cs, txt, *_ in row_cells]
@@ -385,8 +422,23 @@ def parse_hwpx_structure(
                                 and "항목성명" not in compact
                                 and "교과학습" not in compact
                             )
+                            is_generic_sub = compact in ("특기사항", "활동내용", "내용", "비고", "세부능력및특기사항", "세부능력")
                             for c_pos in range(col_addr, col_addr + col_span):
-                                col_role_map[c_pos] = clean_role
+                                prev_role = col_role_map.get(c_pos, "")
+                                prev_kind = col_kind_map.get(c_pos, "")
+                                # Preserve parent header domain for generic child headers (e.g. '봉사활동 > 특기사항', '진로활동 > 특기사항')!
+                                if prev_role and is_generic_sub and clean_role not in prev_role:
+                                    col_role_map[c_pos] = f"{prev_role} · {clean_role}"
+                                else:
+                                    col_role_map[c_pos] = clean_role
+
+                                # Never let generic child '특기사항' un-exclude a parent '봉사활동' column!
+                                if prev_kind == "volunteer" and exclude_volunteer_all:
+                                    col_kind_map[c_pos] = "volunteer"
+                                    system_cols.add(c_pos)
+                                    continue
+
+                                col_kind_map[c_pos] = h_kind
                                 if h_kind == "name":
                                     name_cols.add(c_pos)
                                     system_cols.add(c_pos)
@@ -407,6 +459,27 @@ def parse_hwpx_structure(
                     re.sub(r"\s+", "", col_role_map[k]) for k in sorted(col_role_map)
                 )
 
+                # Inherit schema on headerless continuation tables with identical column count!
+                if not header_row_indices and prev_table_schema is not None and tbl_col_cnt == prev_table_schema["col_count"]:
+                    name_cols = set(prev_table_schema["name_cols"])
+                    club_name_cols = set(prev_table_schema["club_name_cols"])
+                    sub_key_cols = set(prev_table_schema["sub_key_cols"])
+                    col_role_map = dict(prev_table_schema["col_role_map"])
+                    system_cols = set(prev_table_schema["system_cols"])
+                    is_pure_volunteer_tbl = bool(prev_table_schema["is_pure_volunteer_tbl"])
+                    header_sig = str(prev_table_schema["header_sig"])
+                elif header_row_indices and tbl_col_cnt >= 2:
+                    prev_table_schema = {
+                        "col_count": tbl_col_cnt,
+                        "name_cols": set(name_cols),
+                        "club_name_cols": set(club_name_cols),
+                        "sub_key_cols": set(sub_key_cols),
+                        "col_role_map": dict(col_role_map),
+                        "system_cols": set(system_cols),
+                        "is_pure_volunteer_tbl": is_pure_volunteer_tbl,
+                        "header_sig": header_sig,
+                    }
+
                 # Extract student names, sub_key (과목/영역), and dynamic club names (propagating rowSpan!)
                 row_student_map: dict[int, str] = {}
                 row_subkey_map: dict[int, str] = {}
@@ -423,23 +496,25 @@ def parse_hwpx_structure(
                             for rr in range(row_addr, row_addr + row_span):
                                 row_subkey_map[rr] = compact
                         if col_addr in club_name_cols and cell_txt.strip():
-                            cn = re.sub(r"\([^)]*\)", "", cell_txt).strip()
-                            if cn:
-                                for rr in range(row_addr, row_addr + row_span):
-                                    lst = row_club_names_map.setdefault(rr, [])
-                                    if cn not in lst:
-                                        lst.append(cn)
+                            for raw_cn_ln in cell_txt.splitlines():
+                                cn = re.sub(r"\([^)]*\)", "", raw_cn_ln).strip()
+                                if cn:
+                                    for rr in range(row_addr, row_addr + row_span):
+                                        lst = row_club_names_map.setdefault(rr, [])
+                                        if cn not in lst:
+                                            lst.append(cn)
                         if col_addr in name_cols:
-                            if KOREAN_NAME_RE.match(compact) and compact not in NON_NAME_WORDS:
+                            st_val = _extract_valid_student_name(cell_txt)
+                            if st_val:
                                 for rr in range(row_addr, row_addr + row_span):
-                                    row_student_map[rr] = compact
-                                if compact not in seen_names:
-                                    seen_names.add(compact)
-                                    student_names.append(compact)
+                                    row_student_map[rr] = st_val
+                                if st_val not in seen_names:
+                                    seen_names.add(st_val)
+                                    student_names.append(st_val)
                         if compact in NAME_HEADER_KEYWORDS and idx_in_row + 1 < len(row_cells):
                             next_cell = row_cells[idx_in_row + 1]
-                            next_val = re.sub(r"\s+", "", next_cell[4])
-                            if KOREAN_NAME_RE.match(next_val) and next_val not in NON_NAME_WORDS:
+                            next_val = _extract_valid_student_name(next_cell[4])
+                            if next_val:
                                 for rr in range(row_addr, row_addr + max(row_span, next_cell[2])):
                                     row_student_map[rr] = next_val
                                 if next_val not in seen_names:
@@ -452,8 +527,10 @@ def parse_hwpx_structure(
                 # Emit CellRecords with precise domain labels, system-cell flags & stitching metadata
                 for r_idx, row_cells in enumerate(parsed_rows):
                     is_hdr_row = r_idx in header_row_indices
+                    # A row with ANY non-empty text in `name_cols` is a new student row, NEVER a page continuation!
                     row_has_student = bool(name_cols) and any(
-                        row_addr in row_student_map for row_addr, *_ in row_cells
+                        (row_addr in row_student_map) or (col_addr in name_cols and bool(cell_txt.strip()))
+                        for row_addr, col_addr, _rs, _cs, cell_txt, *_ in row_cells
                     )
                     is_cont_row = (not is_hdr_row) and bool(name_cols) and (not row_has_student)
                     is_first_dr = (r_idx == first_data_r)
@@ -486,6 +563,7 @@ def parse_hwpx_structure(
                                 cell_txt,
                                 exclude_volunteer=exclude_volunteer_all,
                                 exclude_club_names=exclude_club_names,
+                                column_role=role,
                             )
                         )
 

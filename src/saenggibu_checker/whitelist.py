@@ -40,6 +40,12 @@ KOREAN_PARTICLES: tuple[str, ...] = (
     "하고",
     "와는",
     "과는",
+    "이는",
+    "이가",
+    "이를",
+    "이의",
+    "이와",
+    "이야",
     "의",
     "은",
     "는",
@@ -71,7 +77,29 @@ _COMMON_2CHAR_NOUNS_GUARD: set[str] = {
     "질문", "대답", "정리", "요약", "분석", "비교", "관찰", "실험", "측정", "제작",
     "작품", "연습", "경기", "규칙", "질서", "예절", "봉사", "나눔", "희망", "미래",
     "보람", "하늘", "바다", "별빛", "가을", "겨울", "여름", "아침", "저녁", "하루",
+    "소리", "도전", "열정", "소망", "기쁨", "우정", "지혜", "은혜", "유리", "보석",
+    "나라", "바른", "노을", "구름", "햇살", "새벽", "열매", "나무", "바람", "향기",
+    "미소", "행복", "평화", "자유", "정의", "용기", "신뢰", "존중", "공감", "연대",
+    "도움", "약속", "추억", "기억", "모습", "성격", "실력", "능력", "재능", "관심", "흥미", "집중",
 }
+
+
+def _josa_conflicts_with_batchim(stem_last_char: str, suffix: str) -> bool:
+    """Return True if `suffix` is a batchim-sensitive Korean particle contradicting `stem_last_char`
+    (e.g. '소리'+'을', '도전'+'를'), so genuine josa typos are NEVER hidden by a 2-char student given name!
+    """
+    if not stem_last_char or not suffix or not ("가" <= stem_last_char <= "힣"):
+        return False
+    jong = (ord(stem_last_char) - 0xAC00) % 28
+    if suffix in ("은", "을", "과", "이", "이는", "이가", "이를", "이의", "이와", "이야", "아") and jong == 0:
+        return True
+    if suffix in ("는", "를", "와", "가", "야") and jong != 0:
+        return True
+    if suffix == "으로" and jong in (0, 8):
+        return True
+    if suffix == "로" and jong not in (0, 8):
+        return True
+    return False
 
 # Common trailing punctuation / brackets around a flagged token
 STRIP_PUNCT_RE = re.compile(
@@ -290,13 +318,14 @@ class WhitelistMatcher:
                 suffix = cleaned[len(name):]
                 if suffix in KOREAN_PARTICLES or suffix in ("학생", "학생은", "학생이", "학생의", "학생을", "학생과"):
                     return True, f"학생 성명+조사 자동 제외 ({name})"
-            # Conservative 2-char given-name guard: NEVER suppress common 2-char Korean nouns!
+            # Conservative 2-char given-name guard: NEVER suppress common 2-char Korean nouns OR batchim-mismatched josa typos!
             if len(name) == 3:
                 given = name[1:]
                 if given not in _COMMON_2CHAR_NOUNS_GUARD and cleaned.startswith(given):
                     suffix = cleaned[2:]
                     if suffix == "" or suffix in KOREAN_PARTICLES:
-                        # If Hancom proposed an actual different word and there's no vocative/josa, be extra careful
+                        if suffix and _josa_conflicts_with_batchim(given[-1], suffix):
+                            continue
                         if not has_suggestion or suffix in ("이", "이는", "이가", "이를", "이의", "이와", "이야", "아", "야", "은", "는", "가", "를", "의"):
                             return True, f"학생 이름(성 생략) 자동 제외 ({name})"
 

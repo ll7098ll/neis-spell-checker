@@ -1230,3 +1230,409 @@ def test_full_pipeline_tier3_empty_dictionary_end_to_end(tmp_path: Path):
     assert "보고서을" in dels and "보고서를" in inss
     assert "풀엇다" in dels and "풀었다" in inss
     assert len(markpens) >= 3 and len(memos) >= 3
+
+
+# ======================================================================
+# Comprehensive Regression Suite (All 15 Audited Bugs + Club Filter Fix)
+# ======================================================================
+def test_regression_contextual_club_names_linebreak_and_volunteer_safety(tmp_path: Path):
+    from saenggibu_checker.neis_filter import is_neis_system_line, strip_neis_line_with_offset
+    from saenggibu_checker.table_stitcher import stitch_table_records
+
+    # 1) Suffix-free creative club name '(탐구새싹이1)' in merged '자율·자치/동아리' column
+    raw_club = "(탐구새싹이1) 구운 계란 껍질을 조심스럽게 관찰함."
+    clean_c, off_c, clubs_c = strip_neis_line_with_offset(raw_club, column_role="자율·자치/동아리")
+    assert clean_c == "구운 계란 껍질을 조심스럽게 관찰함."
+    assert raw_club[off_c : off_c + len(clean_c)] == clean_c
+    assert clubs_c == ["탐구새싹이1"]
+
+    # Digit after suffix '(축구부1)' works even without club column hint
+    clean_s, off_s, clubs_s = strip_neis_line_with_offset("(축구부1) 패스 연습을 함.")
+    assert clean_s == "패스 연습을 함." and clubs_s == ["축구부1"]
+
+    # Guards: math expressions, officer/semester parens & narrative parens with postpositions are NOT stripped
+    assert strip_neis_line_with_offset("(소수)÷(소수)를 계산함.", column_role="자율·자치/동아리")[0] == "(소수)÷(소수)를 계산함."
+    assert strip_neis_line_with_offset("(1학기) 학급 회의를 주관함.", column_role="자율·자치/동아리")[0] == "(1학기) 학급 회의를 주관함."
+    assert strip_neis_line_with_offset("(학생자치회) 활동에 참여함.", column_role="자율·자치/동아리")[0] == "(학생자치회) 활동에 참여함."
+
+    # 2) Multi-line cell ending in sports club line MUST NOT be marked system cell!
+    multi_txt = "(자율·자치활동) 학급 회의를 주관하며 문제를 풀엇다.\n(동아리활동) (건강걷기부(1-1) : 방과후학교스포츠클럽)"
+    assert is_neis_system_line(multi_txt, column_role="자율·자치/동아리") is False
+
+    # 3) Narrative ending with '(17시간)' MUST NOT be wiped as volunteer; '(2시간)' in ctx MUST NOT hide real typo!
+    assert strip_neis_line_with_offset("방과후 독서 프로그램에 적극 참며함(17시간)")[0] == "방과후 독서 프로그램에 적극 참며함(17시간)"
+    assert match_neis_system_exclusion("참며함", "심폐소생술 교육(2시간)에 참며함.", None)[0] is False
+    # Respects exclude_club_names=False option
+    assert match_neis_system_exclusion("건강걷기부", "(건강걷기부(1-1) : 방과후학교스포츠클럽)", None, exclude_club_names=False)[0] is False
+
+    # 4) Intra-paragraph <hp:lineBreak/> before (동아리활동) / (탐구새싹이1) keeps exact orig_offset & avoids fake double space!
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+<hs:sec xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section"
+        xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph">
+  <hp:p id="1"><hp:run><hp:tbl rowCnt="2" colCnt="2">
+    <hp:tr>
+      <hp:tc><hp:cellAddr colAddr="0" rowAddr="0"/><hp:subList><hp:p><hp:run><hp:t>성명</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="1" rowAddr="0"/><hp:subList><hp:p><hp:run><hp:t>자율·자치/동아리</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+    </hp:tr>
+    <hp:tr>
+      <hp:tc><hp:cellAddr colAddr="0" rowAddr="1"/><hp:subList><hp:p><hp:run><hp:t>한하준</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="1" rowAddr="1"/><hp:subList><hp:p><hp:run><hp:t>학교폭력 예방교육에 참여함. <hp:lineBreak/>(탐구새싹이1) 구운 계란 껍질을 관찰함.</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+    </hp:tr>
+  </hp:tbl></hp:run></hp:p>
+</hs:sec>"""
+    hwpx = tmp_path / "club_linebreak.hwpx"
+    with zipfile.ZipFile(hwpx, "w") as zf:
+        zf.writestr("Contents/section0.xml", xml.encode("utf-8"))
+
+    recs, students = parse_hwpx_structure(hwpx)
+    assert students == ["한하준"]
+    st = stitch_table_records(recs)
+    vtexts = [sp.virtual_text for sp in st.staged_paragraphs]
+    assert vtexts == ["학교폭력 예방교육에 참여함.", "구운 계란 껍질을 관찰함."]
+    # Verify exact orig_offset into flattened orig_para_text for second slice!
+    seg1 = st.staged_paragraphs[1].segments[0]
+    assert seg1.orig_para_text[seg1.orig_offset : seg1.orig_offset + len("구운 계란 껍질을 관찰함.")] == "구운 계란 껍질을 관찰함."
+    assert "탐구새싹이1" in st.staged_paragraphs[1].primary_record.club_names
+    # No false continuous-space hit around <hp:lineBreak/>!
+    assert detect_extra_obvious_spacing_issues(recs, [], 0, stitched_paragraphs=st.staged_paragraphs) == []
+
+
+def test_regression_nocom_word_extraction_and_dedup_staging():
+    from saenggibu_checker.models import CheckOptions, ParagraphSegment, StitchedParagraph
+    from saenggibu_checker.nocom_engine import (
+        build_unique_staging_plan,
+        expand_nocom_hit_to_paragraphs,
+        extract_flagged_word_from_context,
+    )
+
+    # 1) Exact screenshot regression: 1 word -> 3 words MUST NOT grab ')' + next word '구운'!
+    assert extract_flagged_word_from_context("(탐구새싹이1) 구운 계란 껍질을 조심스럽게", ["탐구 새싹이 1"]) == "탐구새싹이1"
+    # 2) Converse: 3 words -> 1 word merge!
+    assert extract_flagged_word_from_context("학생은 학교 폭력 예방 교육을 받음.", ["학교폭력예방"]) == "학교 폭력 예방"
+    # 3) First-word & last-word no-suggestion typos (not blindly picking center token!)
+    assert extract_flagged_word_from_context("귺롷게 발표를 진행함.", [], para_text="귺롷게 발표를 진행함.") == "귺롷게"
+    assert extract_flagged_word_from_context("발표를 진행 귺롷게.", [], para_text="발표를 진행 귺롷게.") == "귺롷게"
+
+    # 4) Deduplicated No-COM staging expands a single hit accurately across 5 consecutive identical students!
+    shared_txt = "학교폭력 예방교육을 열심히 풀엇다."
+    st_paras = []
+    for i in range(5):
+        rec = CellRecord(location=f"학생{i+1} · 자율활동 (표1)", student_name=f"학생{i+1}", column_role="자율활동", text=shared_txt, section_name="Contents/section0.xml", paragraphs=[shared_txt], para_uids=[i + 1])
+        seg = ParagraphSegment(rec, "Contents/section0.xml", i + 1, shared_txt, i, 0, len(shared_txt), 0)
+        st_paras.append(StitchedParagraph(shared_txt, [seg], [], rec, rec.location, False))
+
+    unique_staged, vmap = build_unique_staging_plan(st_paras)
+    assert len(unique_staged) == 1
+    assert vmap[shared_txt] == [0, 1, 2, 3, 4]
+
+    expanded = expand_nocom_hit_to_paragraphs(
+        display_word="풀엇다",
+        suggestions=["풀었다"],
+        category="어미 오류",
+        help_text="",
+        context=shared_txt,
+        char_s=shared_txt.index("풀엇다"),
+        char_e=shared_txt.index("풀엇다") + 3,
+        anchor="열심히 풀엇다",
+        target_indices=vmap[shared_txt],
+        staged_paragraphs=st_paras,
+        options=CheckOptions(),
+        whitelist=WhitelistMatcher(),
+        start_index=0,
+    )
+    assert len(expanded) == 5
+    assert [e.para_uid for e in expanded] == [1, 2, 3, 4, 5]
+    assert [e.student_hint for e in expanded] == [f"학생{i+1} · 자율활동 (표1)" for i in range(5)]
+
+
+def test_regression_virtual_vs_orig_coords_and_stitched_rule_coords():
+    from saenggibu_checker.korean_checker import detect_local_korean_grammar_issues
+    from saenggibu_checker.review_rules import run_comprehensive_review_rules
+    from saenggibu_checker.table_stitcher import (
+        resolve_issue_on_stitched_paragraph,
+        stitch_table_records,
+    )
+
+    # 1) Stripped prefix shifts orig_offset by +7: virtual coords MUST prevent false suppression & duplication!
+    rec = CellRecord(
+        location="김하윤 · 자율활동 (표1)",
+        text="(자율활동) 보고서을 작성하고 문제를 풀엇다.",
+        paragraphs=["(자율활동) 보고서을 작성하고 문제를 풀엇다."],
+        para_uids=[0],
+        section_name="Contents/section0.xml",
+    )
+    doc = stitch_table_records([rec])
+    sp = doc.staged_paragraphs[0]
+    f8_1 = resolve_issue_on_stitched_paragraph(
+        SpellIssue(index=1, original_word="보고서을", suggestions=["보고서를"], selected_replacement="보고서를", category="조사", help_text="", context="", kind=IssueKind.TYPO, selected=True, staged_para_idx=0, char_start=0, char_end=4),
+        sp,
+    )
+    f8_2 = resolve_issue_on_stitched_paragraph(
+        SpellIssue(index=2, original_word="작성하고", suggestions=["작성함"], selected_replacement="작성함", category="test", help_text="", context="", kind=IssueKind.TYPO, selected=True, staged_para_idx=0, char_start=5, char_end=9),
+        sp,
+    )
+    assert f8_1 is not None and f8_2 is not None
+    assert (f8_1.virtual_char_start, f8_1.virtual_char_end) == (0, 4)
+    assert (f8_1.char_start, f8_1.char_end) == (7, 11)
+
+    kg = detect_local_korean_grammar_issues([rec], [f8_1, f8_2], 2, stitched_paragraphs=doc.staged_paragraphs)
+    caught_words = [x.original_word for x in kg]
+    assert "풀엇다" in caught_words
+    assert "보고서을" not in caught_words
+
+    # 2) Stitched logical_rec preserves exact para_uid & char_start for LocalRuleIssue!
+    r1 = CellRecord(location="김하윤 · 자율 (표1)", student_name="김하윤", column_role="자율활동", table_index=1, row_index=1, col_index=2, is_last_data_row=True, section_name="Contents/section0.xml", text="서울대 캠프를", paragraphs=["서울대 캠프를"], para_uids=[10])
+    r2 = CellRecord(location="이어짐 · 자율 (표2)", student_name="", column_role="자율활동", table_index=2, row_index=1, col_index=2, is_page_continuation=True, is_first_data_row=True, section_name="Contents/section0.xml", text="다녀왔다.", paragraphs=["다녀왔다."], para_uids=[20])
+    sdoc = stitch_table_records([r1, r2])
+    r_issues, _ = run_comprehensive_review_rules(sdoc.logical_records, stitched_paragraphs=sdoc.staged_paragraphs)
+    snu = [x for x in r_issues if x.matched_text == "서울대"][0]
+    assert snu.para_uid == 10 and snu.char_start == 0 and snu.char_end == 3
+
+
+def test_regression_memo_para_uid_stability_and_reapply_action_reset(tmp_path: Path):
+    from lxml import etree
+    from saenggibu_checker.hwpx_writer import (
+        apply_issues_to_hwpx_xml,
+        apply_rule_issues_to_hwpx_xml,
+        build_staging_hwpx,
+    )
+    from saenggibu_checker.models import CheckOptions, RuleSeverity
+
+    p = build_staging_hwpx(["문단0 귺롷게 오타.", "문단1 서울대 탐방.", "문단2 서울대 견학."], tmp_path / "memo_uid.hwpx")
+    sp = SpellIssue(
+        index=1, original_word="귺롷게", suggestions=[], selected_replacement="",
+        category="오타", help_text="", context="", kind=IssueKind.NO_SUGGESTION, selected=True,
+        section_name="Contents/section0.xml", para_uid=0, char_start=4, char_end=7,
+    )
+    rl = LocalRuleIssue(
+        rule_type="기재 금지어", location="문단2", matched_text="서울대",
+        context="문단2 서울대 견학.", recommendation="특정 대학명 기재 금지",
+        severity=RuleSeverity.HIGH, selected=True, section_name="Contents/section0.xml",
+        para_uid=2, orig_para_text="문단2 서울대 견학.", char_start=4, char_end=7,
+    )
+
+    apply_issues_to_hwpx_xml(p, [sp], CheckOptions(mark_mode=MarkMode.HYBRID))
+    apply_rule_issues_to_hwpx_xml(p, [rl])
+    assert rl.action == IssueAction.HIGHLIGHT_MEMO
+
+    with zipfile.ZipFile(p, "r") as zf:
+        sec = etree.fromstring(zf.read("Contents/section0.xml"))
+    marked_paras = [
+        "".join(el.itertext())
+        for el in sec
+        if el.tag.endswith("}p") and any(c.tag.endswith("markpenBegin") for c in el.iter())
+    ]
+    assert any("문단2" in t and "서울대" in t for t in marked_paras)
+    assert not any("문단1" in t for t in marked_paras)
+
+    # Re-apply after unchecking rule MUST reset stale HIGHLIGHT_MEMO -> USER_SKIPPED!
+    rl.selected = False
+    p2 = build_staging_hwpx(["문단0 귺롷게 오타.", "문단1 서울대 탐방.", "문단2 서울대 견학."], tmp_path / "memo_uid2.hwpx")
+    apply_rule_issues_to_hwpx_xml(p2, [rl])
+    assert rl.action == IssueAction.USER_SKIPPED
+
+
+def test_regression_parser_multicultural_names_multirow_headers_and_headerless_cont(tmp_path: Path):
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+<hs:sec xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section"
+        xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph">
+  <hp:p id="1"><hp:run><hp:tbl rowCnt="4" colCnt="4">
+    <hp:tr>
+      <hp:tc><hp:cellAddr colAddr="0" rowAddr="0"/><hp:cellSpan colSpan="1" rowSpan="2"/><hp:subList><hp:p><hp:run><hp:t>이름</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="1" rowAddr="0"/><hp:cellSpan colSpan="1" rowSpan="2"/><hp:subList><hp:p><hp:run><hp:t>동아리명</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="2" rowAddr="0"/><hp:subList><hp:p><hp:run><hp:t>봉사활동</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="3" rowAddr="0"/><hp:subList><hp:p><hp:run><hp:t>동아리</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+    </hp:tr>
+    <hp:tr>
+      <hp:tc><hp:cellAddr colAddr="2" rowAddr="1"/><hp:subList><hp:p><hp:run><hp:t>특기사항</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="3" rowAddr="1"/><hp:subList><hp:p><hp:run><hp:t>특기사항</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+    </hp:tr>
+    <hp:tr>
+      <hp:tc><hp:cellAddr colAddr="0" rowAddr="2"/><hp:subList><hp:p><hp:run><hp:t>응우옌민수</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="1" rowAddr="2"/><hp:subList><hp:p><hp:run><hp:t>탐구새싹이1</hp:t></hp:run></hp:p><hp:p><hp:run><hp:t>건강걷기부(1-1)</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="2" rowAddr="2"/><hp:subList><hp:p><hp:run><hp:t>교내 봉사 열심히 함.</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="3" rowAddr="2"/><hp:subList><hp:p><hp:run><hp:t>실험에 적극 참여함.</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+    </hp:tr>
+    <hp:tr>
+      <hp:tc><hp:cellAddr colAddr="0" rowAddr="3"/><hp:subList><hp:p><hp:run><hp:t>김하윤(전입)</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="1" rowAddr="3"/><hp:subList><hp:p><hp:run><hp:t>책사랑</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="2" rowAddr="3"/><hp:subList><hp:p><hp:run><hp:t>봉사 기록.</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="3" rowAddr="3"/><hp:subList><hp:p><hp:run><hp:t>독서를 즐김.</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+    </hp:tr>
+  </hp:tbl></hp:run></hp:p>
+  <hp:p id="2"><hp:run><hp:tbl rowCnt="1" colCnt="4">
+    <hp:tr>
+      <hp:tc><hp:cellAddr colAddr="0" rowAddr="0"/><hp:subList><hp:p><hp:run><hp:t>박서준</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="1" rowAddr="0"/><hp:subList><hp:p><hp:run><hp:t>코딩메이커</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="2" rowAddr="0"/><hp:subList><hp:p><hp:run><hp:t>봉사 이어짐.</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="3" rowAddr="0"/><hp:subList><hp:p><hp:run><hp:t>코드를 작성함.</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+    </hp:tr>
+  </hp:tbl></hp:run></hp:p>
+</hs:sec>"""
+    hwpx = tmp_path / "parser_regressions.hwpx"
+    with zipfile.ZipFile(hwpx, "w") as zf:
+        zf.writestr("Contents/section0.xml", xml.encode("utf-8"))
+
+    recs, students = parse_hwpx_structure(hwpx)
+    assert students == ["응우옌민수", "김하윤", "박서준"]
+
+    # Volunteer > 특기사항 MUST stay excluded as system cell on BOTH tables (including headerless table 2!)
+    vol_cells = [r for r in recs if "봉사" in r.text and r.column_role != "헤더"]
+    assert len(vol_cells) == 3 and all(r.is_system_cell for r in vol_cells)
+
+    # Multicultural & (전입) student rows are NEVER treated as page continuations, and multi-line clubs split properly
+    minsu_narr = [r for r in recs if "실험에 적극" in r.text][0]
+    assert minsu_narr.student_name == "응우옌민수"
+    assert minsu_narr.is_page_continuation is False
+    assert set(minsu_narr.club_names) == {"탐구새싹이1", "건강걷기부"}
+
+    hayoon_narr = [r for r in recs if "독서를 즐김" in r.text][0]
+    assert hayoon_narr.student_name == "김하윤" and hayoon_narr.is_page_continuation is False
+
+    # Headerless table 2 inherited column schema properly!
+    seojun_narr = [r for r in recs if "코드를 작성함" in r.text][0]
+    assert seojun_narr.student_name == "박서준" and "동아리" in seojun_narr.column_role
+
+
+def test_regression_officer_merged_col_rules_grammar_and_whitelist():
+    from saenggibu_checker.korean_checker import detect_local_korean_grammar_issues
+    from saenggibu_checker.officer_checker import analyze_officer_records
+    from saenggibu_checker.review_rules import _byte_limit_for_record, run_comprehensive_review_rules
+
+    # 1) Officer checks work inside merged '자율·자치/동아리' + catch Korean date format & 1학기 Dec mismatch
+    r_off1 = CellRecord(location="한하준 · 자율·자치/동아리 (표1)", student_name="한하준", column_role="자율·자치/동아리", text="1학기 회장(2025.3.1-2025.12.31)으로 학급 회의를 이끎.")
+    r_off2 = CellRecord(location="김하윤 · 자율·자치/동아리 (표1)", student_name="김하윤", column_role="자율·자치/동아리", text="1학기 학급회장(2025년 3월 1일 ~ 8월 18일)으로 활동함.")
+    offs, off_iss = analyze_officer_records([r_off1, r_off2])
+    assert len(offs) == 2 and len(off_iss) == 2
+    assert "소속 구분" in " ".join(offs[0].notes) and "겹칩니다" in " ".join(offs[0].notes)
+    assert "한글/비표준" in " ".join(offs[1].notes)
+
+    # 2) Merged creative column byte limits (3000B / 5100B + per-area split when area tags exist)
+    assert _byte_limit_for_record(r_off1, "elementary") == (3000, "자율·자치/동아리(통합)")
+    r_m3 = CellRecord(location="x", column_role="자율·자치/동아리/진로", text="x")
+    assert _byte_limit_for_record(r_m3, "elementary") == (5100, "자율·자치/동아리/진로(통합)")
+    r_per_area = CellRecord(
+        location="한하준 · 자율·자치/동아리/진로",
+        student_name="한하준",
+        column_role="자율·자치/동아리/진로",
+        text="(자율·자치활동) " + ("학급 활동에 성실히 참여함. " * 45) + "\n(동아리활동) (탐구새싹이1) 구운 계란을 관찰함.",
+    )
+    area_iss, _ = run_comprehensive_review_rules([r_per_area], school_level="elementary")
+    assert any(x.rule_type == "바이트 초과" and "자율·자치활동" in x.recommendation for x in area_iss)
+
+    # 3) Zero false positives on award-substring words, everyday compounds, family events & leap-year Feb 29!
+    clean_rec = CellRecord(
+        location="김하윤 · 교과학습발달상황",
+        student_name="김하윤",
+        column_role="교과학습발달상황",
+        text=(
+            "활동상의 어려움을 극복하고 행동상의 변화를 보임. 임금상승과 중앙은행의 역할을 탐구함. "
+            "식물의 성장원리를 조사하고 영상장비를 활용함. 검은상자 속 물체를 추리하고 동상이몽을 이해함. "
+            "수상가옥과 도로공사 현장을 조사하고 교실박물관을 꾸밈. "
+            "학부모 공개수업에서 학급 임원으로서 발표함. 할머니께서 병원에 입원하셨을 때 편지를 씀. "
+            "부모님과 함께 직장 체험에 참여함. 2월 29일에 자료를 정리함."
+        ),
+    )
+    fp_iss, _ = run_comprehensive_review_rules([clean_rec], forbidden_words=[], negative_behavior_words=[])
+    assert [x for x in fp_iss if x.rule_type == "기재 금지어"] == []
+    assert [x for x in fp_iss if x.rule_type == "시점·날짜 확인"] == []
+
+    # 4) Clause-aware negative behavior + ASCII straight quote imbalance
+    neg_rec = CellRecord(
+        location="박서준 · 행동특성 및 종합의견",
+        student_name="박서준",
+        column_role="행동특성 및 종합의견",
+        text='포기하지 않고 끝까지 노력하나 감정 조절에 어려움이 있어 지속적인 지도가 필요함. "열심히 함.',
+    )
+    neg_iss, _ = run_comprehensive_review_rules([neg_rec], forbidden_words=[], negative_behavior_words=[])
+    assert any(x.rule_type == "누가기록 확인" for x in neg_iss)
+    assert any(x.rule_type == "괄호·따옴표 짝" and "큰따옴표" in x.recommendation for x in neg_iss)
+
+    # 5) Local Korean grammar false positives fixed + compound -되서 + adjacent NBSPs + date '.,' guard
+    g_rec = CellRecord(
+        location="한하준 · 자율활동",
+        text="부모님께 문안하고 효도를 실천함. 빼앗지만 않으면 됨. 2025.03.01., 2025.04.02.에 실시된 행사가 완성되서 기쁨. a\u00A0b\u00A0c",
+    )
+    g_hits = detect_local_korean_grammar_issues([g_rec], [], 0)
+    g_origs = {h.original_word: h.selected_replacement for h in g_hits}
+    assert "빼앗지만" not in g_origs and "문안하고" not in g_origs
+    assert not any(".," in k for k in g_origs)
+    assert g_origs.get("완성되서") == "완성돼서"
+    assert sum(1 for h in g_hits if h.category == "비표준 공백(NBSP)") == 2
+
+    # 6) Whitelist dead-code particles fixed & 2-char student given names NEVER suppress real josa typos!
+    wl = WhitelistMatcher(student_names=["김하윤", "김소리", "박도전"])
+    assert wl.match("하윤이는")[0] is True
+    assert wl.match("소리을")[0] is False
+    assert wl.match("도전를")[0] is False
+
+    # 7) Spacing: 1-char normal nouns ('한 번', '그 중') are STRICT_SPACING, not OBVIOUS_SPACING!
+    assert classify_spell_issue("한 번", ["한번"]) == IssueKind.STRICT_SPACING
+    assert classify_spell_issue("그 중", ["그중"]) == IssueKind.STRICT_SPACING
+    assert classify_spell_issue("학생 은", ["학생은"]) == IssueKind.OBVIOUS_SPACING
+
+    # 8) Sanitize Hancom 2024 bundled strict-spacing split inside OBVIOUS_SPACING under SCHOOL_RELAXED
+    from saenggibu_checker.spacing_filter import sanitize_obvious_spacing_suggestions
+    s_clean = sanitize_obvious_spacing_suggestions(
+        "참여함.  배구형", ["참여함. 배 구형"], IssueKind.OBVIOUS_SPACING, SpacingPolicy.SCHOOL_RELAXED
+    )
+    assert s_clean[0] == "참여함. 배구형"
+    assert "참여함. 배 구형" in s_clean
+    # Detached particle merge + double space is still preserved!
+    s_det = sanitize_obvious_spacing_suggestions(
+        "학생 이  풀음", ["학생이 풀음"], IssueKind.OBVIOUS_SPACING, SpacingPolicy.SCHOOL_RELAXED
+    )
+    assert s_det == ["학생이 풀음"]
+
+
+def test_regression_gui_rule_count_sync_and_settings_deletion_persistence(tmp_path: Path):
+    # 1) Deleting a forbidden word in custom settings MUST persist across reload!
+    s = AppSettings.defaults()
+    s.use_custom_dictionaries = True
+    s.forbidden_categories = {"사용자 추가 금지어": ["서울대"]}
+    save_app_settings(s, config_dir=tmp_path)
+    reloaded = load_app_settings(config_dir=tmp_path)
+    assert reloaded.all_forbidden_words() == ["서울대"]
+    assert "유튜브" not in reloaded.all_forbidden_words()
+
+    # 2) GUI Tab 2 file filter syncs rule/officer tables & Tab 3 includes count_rule_marked!
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtWidgets import QApplication
+    from saenggibu_checker.gui import MainWindow
+    from saenggibu_checker.models import OfficerRecord, RuleSeverity
+
+    f1 = tmp_path / "1-1.hwpx"
+    f2 = tmp_path / "1-2.hwpx"
+    f1.write_bytes(b"a")
+    f2.write_bytes(b"b")
+
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow(initial_files=[f1, f2], skip_initial_setup=True)
+    assert win.result_table.horizontalHeaderItem(5).text() == "자동 제외"
+
+    r1 = LocalRuleIssue(rule_type="기재 금지어", location="A", matched_text="서울대", context="서울대", recommendation="금지", severity=RuleSeverity.HIGH, selected=True, action=IssueAction.HIGHLIGHT_MEMO)
+    r2 = LocalRuleIssue(rule_type="기재 금지어", location="B", matched_text="유튜브", context="유튜브", recommendation="금지", severity=RuleSeverity.HIGH, selected=True, action=IssueAction.HIGHLIGHT_MEMO)
+    o1 = OfficerRecord(student_name="김하윤", location="A", role_text="1학기 학급회장", period_text="2025.03.01.-2025.08.18.")
+    o2 = OfficerRecord(student_name="박서준", location="B", role_text="1학기 학급회장", period_text="2025.03.01.-2025.08.18.")
+    sc1 = ScanResult(source_path=f1, working_hwpx_path=tmp_path / "w1.hwpx", source_sha256="1", hwp_version="13", spacing_policy=SpacingPolicy.SCHOOL_RELAXED, local_rule_issues=[r1], officer_records=[o1])
+    sc2 = ScanResult(source_path=f2, working_hwpx_path=tmp_path / "w2.hwpx", source_sha256="2", hwp_version="13", spacing_policy=SpacingPolicy.SCHOOL_RELAXED, local_rule_issues=[r2], officer_records=[o2])
+
+    win._on_all_scanned([sc1, sc2], [])
+    assert win.rule_table.rowCount() == 2
+    assert win.officer_table.rowCount() == 2
+    # Select file 1 only -> rule_table & officer_table filter down to 1 row!
+    win.flt_file_combo.setCurrentIndex(1)
+    app.processEvents()
+    assert win.rule_table.rowCount() == 1
+    assert win.officer_table.rowCount() == 1
+
+    # Tab 3 result summary reflects count_rule_marked!
+    res1 = CheckResult(source_path=f1, output_hwpx_path=f1, local_rule_issues=[r1])
+    win.result_table.setRowCount(1)
+    win._on_apply_file_done(0, res1)
+    win._on_all_applied([res1], 0, "")
+    assert "1건" in win.result_table.item(0, 3).text()
+    assert "기재요령 형광펜 1건" in win.result_banner_lbl.text()
+
+    win.close()
+    app.processEvents()

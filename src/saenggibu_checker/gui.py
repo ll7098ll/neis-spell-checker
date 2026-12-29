@@ -897,9 +897,9 @@ class MainWindow(QMainWindow):
         self._files: list[Path] = []
         self._scans: list[ScanResult] = []
         self._review_rows: list[tuple[ScanResult, SpellIssue]] = []
-        self._all_local_rules: list[tuple[str, LocalRuleIssue]] = []
-        self._visible_rule_rows: list[tuple[str, LocalRuleIssue]] = []
-        self._all_officer_records: list[tuple[str, OfficerRecord]] = []
+        self._all_local_rules: list[tuple[str, str, LocalRuleIssue]] = []
+        self._visible_rule_rows: list[tuple[str, str, LocalRuleIssue]] = []
+        self._all_officer_records: list[tuple[str, str, OfficerRecord]] = []
         self._row_results: dict[int, CheckResult] = {}
         self._last_results: list[CheckResult] = []
         self._scan_worker: ScanWorkerThread | None = None
@@ -1353,7 +1353,7 @@ class MainWindow(QMainWindow):
         self.flt_file_combo = ModernComboBox()
         self.flt_file_combo.addItem("전체 파일", "__ALL__")
         self.flt_file_combo.setMinimumWidth(160)
-        self.flt_file_combo.currentIndexChanged.connect(self._refresh_review_table)
+        self.flt_file_combo.currentIndexChanged.connect(self._on_file_filter_changed)
         flt_row.addWidget(self.flt_file_combo)
 
         self.flt_kind_combo = ModernComboBox()
@@ -1599,7 +1599,7 @@ class MainWindow(QMainWindow):
 
         self.result_table = QTableWidget(0, 8)
         self.result_table.setHorizontalHeaderLabels(
-            ["원본 파일", "상태", "수정표시", "형광펜+메모", "미선택/제외", "화이트리스트", "기재요령", "소요시간"]
+            ["원본 파일", "상태", "수정표시", "형광펜+메모", "미선택/제외", "자동 제외", "기재요령", "소요시간"]
         )
         self.result_table.setShowGrid(False)
         self.result_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -1999,6 +1999,11 @@ class MainWindow(QMainWindow):
         )
         self.tabs.setCurrentIndex(1)
 
+    def _on_file_filter_changed(self) -> None:
+        self._refresh_review_table()
+        self._render_local_rule_table()
+        self._render_officer_table()
+
     # ------------------------------------------------------------------
     # Tab 2: Review, Structural NEIS Rules (with HWPX checkboxes) & Officer Period Audit Table
     # ------------------------------------------------------------------
@@ -2006,10 +2011,11 @@ class MainWindow(QMainWindow):
         self._all_local_rules = []
         self._all_officer_records = []
         for sr in self._scans:
+            src_key = str(sr.source_path)
             for r in sr.local_rule_issues:
-                self._all_local_rules.append((sr.source_path.name, r))
+                self._all_local_rules.append((src_key, sr.source_path.name, r))
             for o in sr.officer_records:
-                self._all_officer_records.append((sr.source_path.name, o))
+                self._all_officer_records.append((src_key, sr.source_path.name, o))
         self.flt_rule_combo.blockSignals(True)
         self.flt_rule_combo.setCurrentIndex(0)
         self.flt_rule_combo.blockSignals(False)
@@ -2017,15 +2023,17 @@ class MainWindow(QMainWindow):
         self._render_officer_table()
 
     def _render_local_rule_table(self) -> None:
+        file_flt = self.flt_file_combo.currentData()
         rule_flt = self.flt_rule_combo.currentData()
         rows = [
-            (fn, r)
-            for fn, r in self._all_local_rules
-            if rule_flt == "__ALL__" or r.rule_type == rule_flt
+            (sk, fn, r)
+            for sk, fn, r in self._all_local_rules
+            if (file_flt == "__ALL__" or sk == file_flt)
+            and (rule_flt == "__ALL__" or r.rule_type == rule_flt)
         ]
         self._visible_rule_rows = rows
-        sel_cnt = sum(1 for _, r in self._all_local_rules if r.selected)
-        self.rule_tabs.setTabText(0, f"기재요령 · 구조 점검 ({len(self._all_local_rules)})")
+        sel_cnt = sum(1 for _, _, r in self._all_local_rules if r.selected)
+        self.rule_tabs.setTabText(0, f"기재요령 · 구조 점검 ({len(rows)})")
         self.rule_header_lbl.setText(
             f"기재요령 · 구조 점검 — 표시 {len(rows)} / 전체 {len(self._all_local_rules)}건 (HWPX 형광펜 선택 {sel_cnt}건)"
         )
@@ -2049,7 +2057,7 @@ class MainWindow(QMainWindow):
         }
         self._populating_rule_table = True
         self.rule_table.setRowCount(len(rows))
-        for i, (fname, r) in enumerate(rows):
+        for i, (_sk, fname, r) in enumerate(rows):
             can_mark = bool(r.matched_text and r.rule_type != "바이트 초과")
             chk_cell = TableCheckCell(i, checked=(r.selected and can_mark), enabled=can_mark)
             chk_cell.toggled_row.connect(self._on_rule_checkbox_toggled)
@@ -2075,37 +2083,42 @@ class MainWindow(QMainWindow):
         if self._populating_rule_table:
             return
         if 0 <= row < len(self._visible_rule_rows):
-            _, rule_item = self._visible_rule_rows[row]
+            _, _, rule_item = self._visible_rule_rows[row]
             rule_item.selected = checked
-            sel_cnt = sum(1 for _, r in self._all_local_rules if r.selected)
+            sel_cnt = sum(1 for _, _, r in self._all_local_rules if r.selected)
             self.rule_header_lbl.setText(
                 f"기재요령 · 구조 점검 — 표시 {len(self._visible_rule_rows)} / 전체 {len(self._all_local_rules)}건 (HWPX 형광펜 선택 {sel_cnt}건)"
             )
             self._update_selected_summary()
 
     def _select_high_rules(self) -> None:
-        for _, r in self._visible_rule_rows:
+        for _, _, r in self._visible_rule_rows:
             if r.matched_text and r.rule_type != "바이트 초과":
                 r.selected = (r.severity == RuleSeverity.HIGH)
         self._render_local_rule_table()
         self._update_selected_summary()
 
     def _bulk_set_visible_rules(self, checked: bool) -> None:
-        for _, r in self._visible_rule_rows:
+        for _, _, r in self._visible_rule_rows:
             if r.matched_text and r.rule_type != "바이트 초과":
                 r.selected = checked
         self._render_local_rule_table()
         self._update_selected_summary()
 
     def _render_officer_table(self) -> None:
-        rows = self._all_officer_records
-        warn_cnt = sum(1 for _, o in rows if o.status != "정상")
+        file_flt = self.flt_file_combo.currentData()
+        rows = [
+            (sk, fn, o)
+            for sk, fn, o in self._all_officer_records
+            if file_flt == "__ALL__" or sk == file_flt
+        ]
+        warn_cnt = sum(1 for _, _, o in rows if o.status != "정상")
         self.rule_tabs.setTabText(1, f"임원기록 기간 대조표 ({len(rows)})")
         self.officer_header_lbl.setText(
             f"임원기록 기간 일괄 대조표 — 총 {len(rows)}건 (정상 {len(rows) - warn_cnt}건 · 확인 필요 {warn_cnt}건)"
         )
         self.officer_table.setRowCount(len(rows))
-        for i, (fname, o) in enumerate(rows):
+        for i, (_sk, fname, o) in enumerate(rows):
             self.officer_table.setItem(i, 0, QTableWidgetItem(fname))
             self.officer_table.setItem(i, 1, QTableWidgetItem(o.student_name))
             self.officer_table.setItem(i, 2, QTableWidgetItem(o.location))
@@ -2423,17 +2436,27 @@ class MainWindow(QMainWindow):
     def _on_apply_file_done(self, row: int, res: CheckResult) -> None:
         self._row_results[row] = res
         self.result_table.setCellWidget(row, 1, _make_pill_badge("완료", "#ecfdf5", "#047857", "#a7f3d0"))
+        hm_total = res.count_highlight_memo + res.count_rule_marked
+        rule_disp = (
+            f"{len(res.local_rule_issues)}건 (표시 {res.count_rule_marked}건)"
+            if res.count_rule_marked
+            else f"{len(res.local_rule_issues)}건"
+        )
         vals = [
             f"{res.count_track_changed}건",
-            f"{res.count_highlight_memo}건",
+            f"{hm_total}건",
             f"{res.count_user_skipped}건",
             f"{res.count_whitelist_skipped}건",
-            f"{len(res.local_rule_issues)}건",
+            rule_disp,
             f"{res.elapsed_sec:.1f}초",
         ]
         for col, txt in enumerate(vals, start=2):
             it = QTableWidgetItem(txt)
             it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            if col == 3 and res.count_rule_marked:
+                it.setToolTip(
+                    f"오탈자 형광펜+메모 {res.count_highlight_memo}건 + 기재요령 형광펜+메모 {res.count_rule_marked}건"
+                )
             self.result_table.setItem(row, col, it)
         self.result_table.selectRow(row)
         self._on_result_row_selected()
@@ -2464,9 +2487,11 @@ class MainWindow(QMainWindow):
             self._on_result_row_selected()
             tc = sum(r.count_track_changed for r in results)
             hm = sum(r.count_highlight_memo for r in results)
+            rm = sum(r.count_rule_marked for r in results)
             fail_s = f" · 실패 {fail_count}개" if fail_count else ""
+            rule_s = f" · 기재요령 형광펜 {rm}건" if rm else ""
             self.result_banner_lbl.setText(
-                f"생성 완료 — 성공 {len(results)}개{fail_s} · 수정표시 총 {tc}건 · 형광펜+메모 총 {hm}건"
+                f"생성 완료 — 성공 {len(results)}개{fail_s} · 수정표시 총 {tc}건 · 형광펜+메모 총 {hm}건{rule_s}"
             )
             self.result_banner_lbl.setStyleSheet("color: #047857; font-size: 13.5px; font-weight: bold; background: transparent;")
             self.tabs.setTabText(2, f"3. 결과 파일 받기 ({len(results)})")

@@ -23,7 +23,10 @@ from saenggibu_checker.models import (
     SpellIssue,
     StitchedParagraph,
 )
-from saenggibu_checker.neis_filter import strip_neis_line_with_offset
+from saenggibu_checker.neis_filter import (
+    detect_area_tag_in_line,
+    strip_neis_line_with_offset,
+)
 
 _TERMINAL_PUNCT_RE = re.compile(r"[.!?…][\"'”’)\]」』]*$")
 
@@ -86,7 +89,11 @@ def _extract_clean_para_slices(
     exclude_volunteer: bool = True,
     exclude_club_names: bool = True,
 ) -> tuple[list[_RawParaSlice], list[str]]:
-    """Extract clean teacher-authored paragraph slices with exact offsets, dup ranks & dynamic club names."""
+    """Extract clean teacher-authored paragraph slices with exact offsets, dup ranks & dynamic club names.
+
+    Handles both multi-paragraph cells (`<hp:p>`) and intra-paragraph `<hp:lineBreak/>` (`\\n`) splits
+    while tracking `(동아리활동)` / `(자율활동)` / `(진로활동)` context across consecutive lines.
+    """
     slices: list[_RawParaSlice] = []
     club_names: list[str] = list(rec.club_names)
     paras = rec.paragraphs if rec.paragraphs else [ln for ln in rec.text.splitlines() if ln.strip()]
@@ -94,35 +101,70 @@ def _extract_clean_para_slices(
     leads = rec.para_leading_spaces if len(rec.para_leading_spaces) == len(paras) else [False] * len(paras)
     trails = rec.para_trailing_spaces if len(rec.para_trailing_spaces) == len(paras) else [False] * len(paras)
 
+    in_club_ctx = False
+
     for p_txt, p_uid, lead_sp, trail_sp in zip(paras, uids, leads, trails):
-        raw_line = p_txt.strip()
-        if not raw_line:
+        raw_para = p_txt.strip()
+        if not raw_para:
             continue
-        cleaned, orig_off, found_clubs = strip_neis_line_with_offset(
-            raw_line,
-            exclude_volunteer=exclude_volunteer,
-            exclude_club_names=exclude_club_names,
-        )
-        for cn in found_clubs:
-            if cn and cn not in club_names:
-                club_names.append(cn)
-        if not cleaned:
-            continue
-        rank = dup_counter.get(raw_line, 0)
-        dup_counter[raw_line] = rank + 1
-        slices.append(
-            _RawParaSlice(
-                cell_record=rec,
-                section_name=rec.section_name,
-                para_uid=p_uid,
-                orig_para_text=raw_line,
-                clean_text=cleaned,
-                orig_offset=orig_off,
-                orig_dup_rank=rank,
-                has_leading_space=lead_sp,
-                has_trailing_space=trail_sp,
+
+        # Normalize internal `\n` (from `<hp:lineBreak/>`) to `" "` for exact Stage-2 paragraph lookup
+        orig_para_flat = raw_para.replace("\n", " ")
+
+        # Split on internal `\n` while preserving exact 1-char-per-break base offset into `raw_para`
+        sub_lines: list[tuple[str, int]] = []
+        if "\n" in raw_para:
+            pos = 0
+            for part in raw_para.split("\n"):
+                sub_lines.append((part, pos))
+                pos += len(part) + 1
+        else:
+            sub_lines.append((raw_para, 0))
+
+        para_slices_added = 0
+        para_rank: int | None = None
+
+        for sub_idx, (sub_raw, sub_base_off) in enumerate(sub_lines):
+            area = detect_area_tag_in_line(sub_raw)
+            if area == "동아리":
+                in_club_ctx = True
+            elif area in ("자율", "진로", "봉사"):
+                in_club_ctx = False
+
+            cleaned, orig_off, found_clubs = strip_neis_line_with_offset(
+                sub_raw,
+                exclude_volunteer=exclude_volunteer,
+                exclude_club_names=exclude_club_names,
+                column_role=rec.column_role,
+                in_club_context=in_club_ctx,
             )
-        )
+            for cn in found_clubs:
+                if cn and cn not in club_names:
+                    club_names.append(cn)
+            if not cleaned:
+                continue
+
+            if para_rank is None:
+                para_rank = dup_counter.get(orig_para_flat, 0)
+                dup_counter[orig_para_flat] = para_rank + 1
+
+            is_first_sub = (sub_idx == 0)
+            is_last_sub = (sub_idx == len(sub_lines) - 1)
+            slices.append(
+                _RawParaSlice(
+                    cell_record=rec,
+                    section_name=rec.section_name,
+                    para_uid=p_uid,
+                    orig_para_text=orig_para_flat,
+                    clean_text=cleaned,
+                    orig_offset=sub_base_off + orig_off,
+                    orig_dup_rank=para_rank,
+                    has_leading_space=(lead_sp if is_first_sub else False),
+                    has_trailing_space=(trail_sp if is_last_sub else False),
+                )
+            )
+            para_slices_added += 1
+
     if club_names:
         rec.club_names = list(club_names)
     return slices, club_names
@@ -418,6 +460,9 @@ def stitch_table_records(
                 header_signature=ch.header_signature,
                 club_names=list(ch.club_names),
             )
+            # Re-bind all StitchedParagraphs of this chain to `logical_rec` so `stitched_by_rec[id(rec)]` resolves 100%!
+            for sp in st_paras:
+                sp.primary_record = logical_rec
             doc.logical_records.append(logical_rec)
         else:
             doc.logical_records.append(primary)
@@ -481,6 +526,10 @@ def resolve_issue_on_stitched_paragraph(
                             issue.char_start = cs
                             issue.char_end = ce
                             break
+
+    # Preserve exact virtual-text coordinates BEFORE converting `char_start/char_end` to original paragraph offsets!
+    issue.virtual_char_start = cs
+    issue.virtual_char_end = ce
 
     # 2) Map [cs, ce) to overlapping original ParagraphSegments
     overlapping: list[tuple[ParagraphSegment, int, int, str]] = []

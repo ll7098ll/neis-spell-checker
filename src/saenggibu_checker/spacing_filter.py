@@ -31,8 +31,12 @@ from saenggibu_checker.models import (
     SpellIssue,
     StitchedParagraph,
 )
-from saenggibu_checker.neis_filter import strip_neis_system_lines
+from saenggibu_checker.neis_filter import (
+    find_club_protected_spans,
+    strip_neis_system_lines,
+)
 from saenggibu_checker.officer_checker import is_officer_protected_token
+from saenggibu_checker.whitelist import strip_token_punctuation
 
 # Pure continuous whitespace matcher (never consumes surrounding words so adjacent multi-spaces both match!)
 CONTINUOUS_SPACE_ONLY_RE = re.compile(r"(?:[ \t]{2,}|\u3000+)")
@@ -40,8 +44,11 @@ PUNCT_BEFORE_SPACE_RE = re.compile(r"(\S+)([ \t\u3000]+)([.,!?])")
 
 # NEIS system-generated text patterns to exclude even if Hancom F8 flags them
 _NEIS_GRADE_CLASS_RE = re.compile(r"^\d+\s*학년\s+\d+\s*반$")
-_NEIS_CLUB_NAME_RE = re.compile(r"^[가-힣A-Za-z0-9·\-&/+]+(?:부|클럽|반|동아리)$")
-_NEIS_VOLUNTEER_FRAGMENT_RE = re.compile(r"(?:봉사활동)\)|\([0-9.]+\s*시간\)")
+_NEIS_CLUB_NAME_RE = re.compile(
+    r"^[가-힣A-Za-z0-9·\-&/+]+(?:부|클럽|반|동아리|팀|단|회|스카우트|아람단|우주소년단|걸스카우트|보이스카우트|RCY)(?:\s*[0-9A-Za-z]{1,3}(?:반|조|기)?)?$"
+)
+_NEIS_VOLUNTEER_TAG_RE = re.compile(r"[\(\[]\s*봉사\s*활동\s*[\)\]]|봉사활동\s*실적")
+_NEIS_PURE_HOURS_RE = re.compile(r"^\(?\s*\d+(?:\.\d+)?\s*시간\s*\)?$")
 
 # Keywords in Hancom category/help_text indicating a genuine typo (never relax!)
 SERIOUS_TYPO_HINTS: tuple[str, ...] = (
@@ -113,9 +120,12 @@ def match_neis_system_exclusion(
     para_text: str = "",
     char_start: int = -1,
     char_end: int = -1,
+    exclude_volunteer: bool = True,
+    exclude_club_names: bool = True,
 ) -> tuple[bool, str]:
     """Return `(is_excluded, reason)` for NEIS headers, volunteer areas, club/sports-club names, and officer periods."""
     orig = original_word.strip()
+    orig_clean = strip_token_punctuation(orig)
     ctx = context.strip()
 
     if matched_record is not None and matched_record.is_system_cell:
@@ -125,20 +135,46 @@ def match_neis_system_exclusion(
     if _NEIS_GRADE_CLASS_RE.match(orig):
         return True, "나이스 학년·반 머리말 제외"
 
-    if _NEIS_VOLUNTEER_FRAGMENT_RE.search(orig) or _NEIS_VOLUNTEER_FRAGMENT_RE.search(ctx):
-        return True, "나이스 봉사활동 영역 제외"
+    # Volunteer exclusion: NEVER exclude genuine typos just because `(2시간)` appears elsewhere in context!
+    if exclude_volunteer:
+        if _NEIS_VOLUNTEER_TAG_RE.search(orig) or _NEIS_VOLUNTEER_TAG_RE.search(ctx):
+            return True, "나이스 봉사활동 영역 제외"
+        if _NEIS_PURE_HOURS_RE.match(orig):
+            return True, "나이스 활동시간 표기 제외"
 
-    # Club / sports-club names (from context OR dynamically extracted from this student's cell/row!)
-    if any(k in ctx for k in ("방과후학교스포츠클럽", "학교스포츠클럽", "스포츠클럽")):
-        if _NEIS_CLUB_NAME_RE.match(orig) or orig in ctx.split(":")[0]:
-            return True, f"스포츠클럽·동아리명 제외 ({orig})"
-    if _NEIS_CLUB_NAME_RE.match(orig) and (f"{orig}(" in ctx or f"({orig}" in ctx or f"[{orig}" in ctx):
-        return True, f"동아리·부서명 제외 ({orig})"
+    # Club / sports-club names (from inline protected spans, context OR dynamically extracted from this student's cell/row!)
+    if exclude_club_names:
+        col_role = matched_record.column_role if matched_record is not None else ""
+        club_spans = find_club_protected_spans(para_text or ctx, column_role=col_role)
+        if club_spans:
+            if char_start >= 0 and char_end > char_start:
+                for cs, ce in club_spans:
+                    if cs <= char_start and char_end <= ce:
+                        return True, f"동아리·스포츠클럽명 자동 제외 ({orig_clean or orig})"
+            elif para_text or ctx:
+                hay = para_text or ctx
+                pos = hay.find(orig)
+                if pos >= 0:
+                    for cs, ce in club_spans:
+                        if cs <= pos and pos + len(orig) <= ce:
+                            return True, f"동아리·스포츠클럽명 자동 제외 ({orig_clean or orig})"
 
-    if matched_record is not None and matched_record.club_names:
-        for cn in matched_record.club_names:
-            if cn and (orig == cn or (len(cn) >= 2 and orig.startswith(cn) and len(orig) <= len(cn) + 3)):
-                return True, f"동아리·스포츠클럽명 자동 제외 ({cn})"
+        if any(k in ctx for k in ("방과후학교스포츠클럽", "학교스포츠클럽", "스포츠클럽")):
+            if _NEIS_CLUB_NAME_RE.match(orig_clean) or (orig_clean and orig_clean in ctx.split(":")[0]):
+                return True, f"스포츠클럽·동아리명 제외 ({orig_clean or orig})"
+        if orig_clean and _NEIS_CLUB_NAME_RE.match(orig_clean) and (
+            f"{orig_clean}(" in ctx or f"({orig_clean}" in ctx or f"[{orig_clean}" in ctx
+        ):
+            return True, f"동아리·부서명 제외 ({orig_clean})"
+
+        if matched_record is not None and matched_record.club_names:
+            for cn in matched_record.club_names:
+                if cn and (
+                    orig_clean == cn
+                    or orig == cn
+                    or (len(cn) >= 2 and orig_clean.startswith(cn) and len(orig_clean) <= len(cn) + 3)
+                ):
+                    return True, f"동아리·스포츠클럽명 자동 제외 ({cn})"
 
     # Officer title & period blocks (verified by officer_checker, NOT spell typo!)
     ok_off, off_reason = is_officer_protected_token(
@@ -273,7 +309,7 @@ def classify_spell_issue(
         if orig_spaces > repl_spaces:
             parts = orig.split()
             has_detached_particle = any(
-                len(p) == 1 or p in _DETACHED_PARTICLES_ENDINGS for p in parts[1:]
+                p in _DETACHED_PARTICLES_ENDINGS for p in parts[1:]
             )
             if has_detached_particle:
                 return IssueKind.OBVIOUS_SPACING
@@ -302,6 +338,71 @@ def classify_spell_issue(
             return IssueKind.STYLE_ADVISORY
 
     return IssueKind.TYPO
+
+
+def sanitize_obvious_spacing_suggestions(
+    original_word: str,
+    suggestions: list[str],
+    kind: IssueKind,
+    policy: SpacingPolicy,
+) -> list[str]:
+    """Under SCHOOL_RELAXED, prevent Hancom from bundling a strict-spacing word split/merge
+    inside an OBVIOUS_SPACING suggestion (e.g. '참여함.  배구형' -> '참여함. 배 구형' becomes
+    '참여함. 배구형', preserving Hancom's raw suggestion as secondary option).
+    """
+    if (
+        policy != SpacingPolicy.SCHOOL_RELAXED
+        or kind != IssueKind.OBVIOUS_SPACING
+        or not suggestions
+    ):
+        return list(suggestions)
+
+    orig = original_word.strip()
+    repl = suggestions[0].strip()
+    if not orig or not repl:
+        return list(suggestions)
+
+    orig_compact = re.sub(r"\s+", "", orig)
+    repl_compact = re.sub(r"\s+", "", repl)
+    if orig_compact != repl_compact:
+        return list(suggestions)
+
+    safe_ws_fix = re.sub(r"[ \t\u3000]+", " ", orig)
+    safe_ws_fix = re.sub(r" +([.,!?])", r"\1", safe_ws_fix)
+    if safe_ws_fix == orig or safe_ws_fix == repl:
+        return list(suggestions)
+
+    # Allow repl only when it merges detached particles without introducing strict-spacing splits
+    safe_toks = safe_ws_fix.split(" ")
+    repl_toks = repl.split(" ")
+    if len(repl_toks) < len(safe_toks):
+        only_detached = True
+        r_idx = 0
+        s_idx = 0
+        while s_idx < len(safe_toks) and r_idx < len(repl_toks):
+            cur = safe_toks[s_idx]
+            target = repl_toks[r_idx]
+            if cur == target:
+                s_idx += 1
+                r_idx += 1
+                continue
+            merged = cur
+            s_idx += 1
+            while s_idx < len(safe_toks) and len(merged) < len(target):
+                part = safe_toks[s_idx]
+                if part not in _DETACHED_PARTICLES_ENDINGS:
+                    only_detached = False
+                    break
+                merged += part
+                s_idx += 1
+            if not only_detached or merged != target:
+                only_detached = False
+                break
+            r_idx += 1
+        if only_detached and s_idx == len(safe_toks) and r_idx == len(repl_toks):
+            return list(suggestions)
+
+    return [safe_ws_fix] + [s for s in suggestions if s.strip() != safe_ws_fix]
 
 
 def default_selected_for_kind(kind: IssueKind, policy: SpacingPolicy) -> bool:
@@ -389,6 +490,9 @@ def detect_extra_obvious_spacing_issues(
     start_index: int,
     staged_entries: list[tuple[CellRecord, str]] | None = None,
     stitched_paragraphs: list[StitchedParagraph] | None = None,
+    *,
+    exclude_volunteer: bool = True,
+    exclude_club_names: bool = True,
 ) -> list[SpellIssue]:
     """Detect EVERY continuous space (2+ spaces, tabs, full-width spaces) and space-before-punctuation
     in teacher-authored narrative text ONLY (skipping NEIS system headers, volunteer cells & club labels).
@@ -407,7 +511,12 @@ def detect_extra_obvious_spacing_issues(
         for rec in cell_records:
             if rec.is_system_cell:
                 continue
-            cleaned = strip_neis_system_lines(rec.text)
+            cleaned = strip_neis_system_lines(
+                rec.text,
+                exclude_volunteer=exclude_volunteer,
+                exclude_club_names=exclude_club_names,
+                column_role=rec.column_role,
+            )
             if not cleaned:
                 continue
             for raw_ln in cleaned.splitlines():
@@ -432,6 +541,11 @@ def detect_extra_obvious_spacing_issues(
     extras: list[SpellIssue] = []
     idx = start_index
 
+    def _ex_vspan(ex: SpellIssue) -> tuple[int, int]:
+        if ex.virtual_char_start >= 0 and ex.virtual_char_end > ex.virtual_char_start:
+            return ex.virtual_char_start, ex.virtual_char_end
+        return ex.char_start, ex.char_end
+
     for p_idx, rec, line_text, dup_rank in lines_to_scan:
         para_existing = by_para.get(p_idx, [])
         st_para = stitched_by_idx.get(p_idx)
@@ -441,23 +555,32 @@ def detect_extra_obvious_spacing_issues(
             if st_para is not None and st_para.join_boundaries
             else set()
         )
+        club_spans = (
+            find_club_protected_spans(line_text, column_role=rec.column_role)
+            if exclude_club_names
+            else []
+        )
 
         claimed_spans: list[tuple[int, int]] = []
         for ex in para_existing:
-            if ex.char_start >= 0 and ex.char_end > ex.char_start:
+            es, ee = _ex_vspan(ex)
+            if es >= 0 and ee > es:
                 if ex.action == IssueAction.WHITELIST_SKIPPED or ex.selected or ex.kind in (
                     IssueKind.TYPO,
                     IssueKind.NO_SUGGESTION,
                     IssueKind.OBVIOUS_SPACING,
                 ):
-                    claimed_spans.append((ex.char_start, ex.char_end))
+                    claimed_spans.append((es, ee))
 
         handled_ws_spans: list[tuple[int, int]] = []
 
         def _existing_covers_ws(ws_s: int, ws_e: int, spaces: str, phrase_for_legacy: str) -> bool:
+            if any(cs <= ws_s and ws_e <= ce for cs, ce in club_spans):
+                return True
             for ex in para_existing:
-                if ex.char_start >= 0 and ex.char_end > ex.char_start:
-                    if _spans_overlap(ws_s, ws_e, ex.char_start, ex.char_end):
+                es, ee = _ex_vspan(ex)
+                if es >= 0 and ee > es:
+                    if _spans_overlap(ws_s, ws_e, es, ee):
                         if ex.action == IssueAction.WHITELIST_SKIPPED:
                             return True
                         if (
