@@ -1,6 +1,6 @@
 [project]
 name = "saenggibu-checker"
-version = "0.2.0"
+version = "0.2.1"
 description = "100% 오프라인 · 탈사용자사전 학교생활기록부 HWPX 오탈자·기재요령·임원기간 자동 점검기"
 requires-python = ">=3.12"
 dependencies = [
