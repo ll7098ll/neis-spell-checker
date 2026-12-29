@@ -62,24 +62,34 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from saenggibu_checker.hwp_engine import HancomSpellEngine
+from saenggibu_checker.korean_checker import get_kiwi
 from saenggibu_checker.models import (
     CheckOptions,
     CheckResult,
+    HancomStatus,
     IssueAction,
     IssueKind,
+    LocalRuleIssue,
     MarkMode,
+    OfficerRecord,
+    RuleSeverity,
     ScanResult,
     SpacingPolicy,
     SpellIssue,
 )
 from saenggibu_checker.pipeline import (
+    EngineLike,
     apply_scan_result,
     cleanup_scan_temp,
     cleanup_stale_scan_temps,
+    create_best_engine,
     scan_document_pipeline,
 )
-from saenggibu_checker.security import detect_hancom_installation, terminate_pids
+from saenggibu_checker.security import (
+    detect_hancom_installation,
+    launch_hancom_com_repair,
+    terminate_pids,
+)
 from saenggibu_checker.settings import (
     AppSettings,
     load_app_settings,
@@ -336,10 +346,10 @@ def _make_kpi_chip(title: str, value: str, bg: str, fg: str, border: str) -> tup
 
 
 # ======================================================================
-# Initial Setup Wizard & Unified Rules/Dictionaries Dialog
+# Rules & School-Level Settings Dialog (Dictionary-Free Default!)
 # ======================================================================
 class SetupRulesDialog(QDialog):
-    """First-run onboarding & unified editor for official NEIS rules, forbidden words, allowed English, and 누가기록."""
+    """Unified editor focusing on structural NEIS rules, school level & officer period checks (zero dictionary required)."""
 
     def __init__(
         self,
@@ -349,13 +359,12 @@ class SetupRulesDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self._first_run = first_run
+        self._orig_settings = settings
         self.result_settings: AppSettings | None = None
 
-        self.setWindowTitle(
-            "초기 설정 — 생기부 금지어 · 점검 규칙 세팅" if first_run else "생기부 점검 규칙 · 금칙어 설정"
-        )
-        self.resize(820, 650)
-        self.setMinimumSize(720, 560)
+        self.setWindowTitle("생기부 점검 규칙 · 학교급 설정")
+        self.resize(840, 670)
+        self.setMinimumSize(740, 580)
         self.setStyleSheet(
             """
             QDialog { background: #f3f5f9; }
@@ -364,7 +373,7 @@ class SetupRulesDialog(QDialog):
                 border: 1px solid #e2e8f0; border-radius: 12px; background: #ffffff; padding: 12px; top: -1px;
             }
             QTabBar::tab {
-                background: #e9eef6; color: #475569; padding: 8px 15px; margin-right: 5px;
+                background: #e9eef6; color: #475569; padding: 8px 16px; margin-right: 6px;
                 margin-bottom: 5px; border-radius: 8px; font-weight: bold; font-size: 12.5px;
             }
             QTabBar::tab:hover { background: #dbeafe; color: #1e3a8a; }
@@ -374,6 +383,13 @@ class SetupRulesDialog(QDialog):
                 padding: 8px; font-size: 12px; color: #0f172a;
             }
             QPlainTextEdit:focus { border-color: #2563eb; }
+            QPlainTextEdit:disabled { background: #f8fafc; color: #94a3b8; }
+            QComboBox {
+                background: #ffffff; border: 1.5px solid #cbd5e1; border-radius: 8px;
+                padding: 5px 28px 5px 10px; font-size: 12px; color: #0f172a;
+            }
+            QComboBox::drop-down { border: none; width: 24px; }
+            QComboBox::down-arrow { image: none; width: 0px; height: 0px; }
             QPushButton {
                 background: #ffffff; border: 1.5px solid #cbd5e1; border-radius: 8px;
                 padding: 8px 16px; font-size: 12.5px; font-weight: 600; color: #334155;
@@ -390,20 +406,16 @@ class SetupRulesDialog(QDialog):
         root.setContentsMargins(16, 14, 16, 14)
         root.setSpacing(10)
 
-        # Header intro banner
         banner = QFrame()
         banner.setStyleSheet("QFrame { background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 10px; }")
         b_lay = QVBoxLayout(banner)
         b_lay.setContentsMargins(14, 10, 14, 10)
         b_lay.setSpacing(3)
-        b_title = QLabel(
-            "처음 오셨네요! 학교 기준에 맞게 금칙어와 기재요령 규칙을 먼저 확인해 보세요."
-            if first_run
-            else "학교생활기록부 기재요령 점검 규칙과 금칙어·허용 사전을 관리합니다."
-        )
+        b_title = QLabel("사용자 사전 없이 구조·문맥·음운 규칙으로 생기부를 정밀 점검합니다.")
         b_title.setStyleSheet("color: #1e3a8a; font-size: 13.5px; font-weight: bold; background: transparent; border: none;")
         b_desc = QLabel(
-            "교육부 생기부 기재요령(명사형 어미, 영문 제한, 특수문자 지양, 부정적 행동특성 누가기록, 대학·기관·상호·수상 금지)을 기본값으로 미리 세팅해 두었습니다. 쉼표(,) 또는 줄바꿈으로 자유롭게 추가·삭제할 수 있습니다."
+            "봉사활동·동아리명·스포츠클럽명은 자동 제외하고, 임원기록은 오탈자 대신 기간·소속·날짜 형식을 전용 검증합니다. "
+            "별도 사전을 등록하지 않아도 바로 정확한 점검이 가능합니다."
         )
         b_desc.setWordWrap(True)
         b_desc.setStyleSheet("color: #334155; font-size: 12px; background: transparent; border: none;")
@@ -412,14 +424,10 @@ class SetupRulesDialog(QDialog):
         root.addWidget(banner)
 
         self.tabs = QTabWidget()
-        self.forbidden_editors: dict[str, QPlainTextEdit] = {}
-        self.tabs.addTab(self._build_forbidden_tab(), "1. 기재 금지어")
-        self.tabs.addTab(self._build_allowed_tab(), "2. 허용 영문 · 화이트리스트")
-        self.tabs.addTab(self._build_behavior_tab(), "3. 행동특성 누가기록")
-        self.tabs.addTab(self._build_rules_toggle_tab(), "4. 점검 항목 ON/OFF")
+        self.tabs.addTab(self._build_rules_tab(), "1. 점검 규칙 · 학교급 · 임원 기준")
+        self.tabs.addTab(self._build_advanced_exceptions_tab(), "2. 고급 예외 설정 (선택 · 기본 미사용)")
         root.addWidget(self.tabs, 1)
 
-        # Bottom action row
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
         btn_reset = QPushButton("기본값으로 복원")
@@ -427,200 +435,209 @@ class SetupRulesDialog(QDialog):
         btn_row.addWidget(btn_reset)
         btn_row.addStretch()
 
-        if first_run:
-            btn_skip = QPushButton("기본값으로 바로 시작")
-            btn_skip.clicked.connect(self._accept_with_defaults)
-            btn_save = QPushButton("설정 저장하고 시작")
-            btn_save.setObjectName("primaryBtn")
-            btn_save.clicked.connect(self._on_save)
-            btn_row.addWidget(btn_skip)
-            btn_row.addWidget(btn_save)
-        else:
-            btn_cancel = QPushButton("취소")
-            btn_cancel.clicked.connect(self.reject)
-            btn_save = QPushButton("설정 저장")
-            btn_save.setObjectName("primaryBtn")
-            btn_save.clicked.connect(self._on_save)
-            btn_row.addWidget(btn_cancel)
-            btn_row.addWidget(btn_save)
+        btn_cancel = QPushButton("취소")
+        btn_cancel.clicked.connect(self.reject)
+        btn_save = QPushButton("설정 저장")
+        btn_save.setObjectName("primaryBtn")
+        btn_save.clicked.connect(self._on_save)
+        btn_row.addWidget(btn_cancel)
+        btn_row.addWidget(btn_save)
         root.addLayout(btn_row)
 
         self._load_into_fields(settings)
 
-    def _build_forbidden_tab(self) -> QWidget:
+    def _build_rules_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(4, 4, 4, 4)
-        lay.setSpacing(8)
-        note = QLabel(
-            "• 생기부 모든 항목에 대학명, 기관명, 상호명(유튜브·줌·엔트리 등), 수상실적, 교내외 인증시험, 강사명 등의 기재를 금지합니다.\n"
-            "• 자동 예외: 교육부·시도교육청·교육지원청 및 소속기관 / 봉사활동 실적 열의 '장소 또는 주관기관명' / 일상 복합어(의사소통, 건강검사, 교수-학습 등)."
-        )
-        note.setWordWrap(True)
-        note.setStyleSheet("color: #475569; font-size: 11.5px;")
-        lay.addWidget(note)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(10)
 
+        # Top row: School level + Officer separator preference
+        top_card = QFrame()
+        top_card.setStyleSheet("QFrame { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; }")
+        tg = QGridLayout(top_card)
+        tg.setContentsMargins(12, 10, 12, 10)
+        tg.setHorizontalSpacing(14)
+        tg.setVerticalSpacing(8)
+        tg.setColumnStretch(1, 1)
+        tg.setColumnStretch(3, 1)
+
+        l_lv = QLabel("학교급 (바이트 기준)")
+        l_lv.setStyleSheet("font-weight: bold; font-size: 12px; background: transparent; border: none;")
+        self.cmb_school_level = ModernComboBox()
+        self.cmb_school_level.addItem("초등학교", "elementary")
+        self.cmb_school_level.addItem("중학교", "middle")
+        self.cmb_school_level.addItem("고등학교", "high")
+
+        l_sep = QLabel("임원 기간 연결 기호")
+        l_sep.setStyleSheet("font-weight: bold; font-size: 12px; background: transparent; border: none;")
+        self.cmb_officer_sep = ModernComboBox()
+        self.cmb_officer_sep.addItem("문서 내 통일성 자동 검사 [권장]", "auto")
+        self.cmb_officer_sep.addItem("하이픈('-') 표준 (예: 2026.03.01.-2026.08.18.)", "-")
+        self.cmb_officer_sep.addItem("물결표('~') 기준 (예: 2026.03.01.~2026.08.18.)", "~")
+
+        tg.addWidget(l_lv, 0, 0)
+        tg.addWidget(self.cmb_school_level, 0, 1)
+        tg.addWidget(l_sep, 0, 2)
+        tg.addWidget(self.cmb_officer_sep, 0, 3)
+
+        self.chk_excl_volunteer = ModernCheckBox("봉사활동 영역 전체 자동 제외")
+        self.chk_excl_clubs = ModernCheckBox("동아리명·학교스포츠클럽명 자동 제외 (서술 본문은 검사)")
+        self.chk_merge_splits = ModernCheckBox("일람표 페이지 잘림 셀 자동 연결")
+        self.chk_apply_rules_hwpx = ModernCheckBox("선택한 기재요령 위반도 결과 HWPX에 형광펜+메모로 표시")
+        tg.addWidget(self.chk_excl_volunteer, 1, 0, 1, 2)
+        tg.addWidget(self.chk_excl_clubs, 1, 2, 1, 2)
+        tg.addWidget(self.chk_merge_splits, 2, 0, 1, 2)
+        tg.addWidget(self.chk_apply_rules_hwpx, 2, 2, 1, 2)
+        lay.addWidget(top_card)
+
+        # 2-column grid of structural/contextual check toggles
         grid = QGridLayout()
-        grid.setSpacing(10)
-        cat_specs = [
-            ("대학명", "대학명 (예: 서울대, KAIST, 의대 등)", 0, 0),
-            ("국제기구·기관·장소명", "국제기구·기관·장소명 (예: 유네스코, OECD, UN, 백남준 아트센터 등)", 0, 1),
-            ("상호·플랫폼·SW명", "상호·플랫폼·SW명 (예: 유튜브, 줌, 엔트리, 커리어넷, 스크래치 등)", 1, 0),
-            ("수상·인증시험·사교육·강사·부모직업", "수상실적·인증시험·사교육·강사·부모직업", 1, 1),
+        grid.setSpacing(8)
+
+        def _make_toggle_card(title: str, desc: str) -> tuple[QFrame, ModernCheckBox]:
+            card = QFrame()
+            card.setStyleSheet("QFrame { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 9px; }")
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(11, 8, 11, 8)
+            cl.setSpacing(2)
+            chk = ModernCheckBox(title)
+            chk.setFont(QFont("맑은 고딕", 9.5, QFont.Weight.Bold))
+            dl = QLabel(desc)
+            dl.setWordWrap(True)
+            dl.setStyleSheet("color: #64748b; font-size: 11px; padding-left: 26px; border: none; background: transparent;")
+            cl.addWidget(chk)
+            cl.addWidget(dl)
+            return card, chk
+
+        specs = [
+            ("chk_rule_officer", "임원기록 기간·소속·표기 검증", "임원명·기간은 오탈자 제외, 소속·기간 누락·0패딩·달력·학기·반 통일성 검증"),
+            ("chk_rule_cross_name", "타 학생 이름 혼입 감지", "다른 학생 성명이 복붙으로 섞인 오기재를 학급 명단 대조로 즉시 포착"),
+            ("chk_rule_grammar", "로컬 조사 호응·빈발 오타 독립 보완", "한컴 PC 사용자 사전 영향 없이 받침 조사·어미 오타·비표준어 독립 검출"),
+            ("chk_rule_nominal", "명사형 어미 종결 · 마침표 누락", "인용문 오탐 없이 비명사형 종결(~다/요/습니다) 및 마침표 누락 검출"),
+            ("chk_rule_forbidden", "기재 금지어 (구조·문맥 패턴)", "대학명·외부기관·수상/등수·상호/URL·부모직업 문맥 결합(교육청 자동 예외)"),
+            ("chk_rule_behavior", "행동특성 누가기록 확인 (극성 인식)", "부정 행동 표현 감지 시 누가기록 안내 (극복·해결 등 긍정 전환 자동 제외)"),
+            ("chk_rule_english", "영문 표기 제한 (교과·기호 예외)", "영어 교과·화학식·수학기호·도서명·허용 단위 외 영문 표기 확인"),
+            ("chk_rule_symbols", "특수문자 · 기호 · 이모지 지양", "수학 기호(+×÷=), 도형(○△□), 장식 기호, 화살표, 이모지 검출"),
+            ("chk_rule_punct", "괄호·따옴표 짝 · 숨은 공백", "괄호/따옴표 짝 불일치, 제로폭/NBSP 공백, 전각·중복 문장부호 검출"),
+            ("chk_rule_bytes_dup", "바이트 초과 · 중복 문장 감지", "나이스 UTF-8 바이트 초과 및 셀 내·학생 간 복붙 중복 서술 감지"),
         ]
-        for key, label, r, c in cat_specs:
-            box = QWidget()
-            bl = QVBoxLayout(box)
-            bl.setContentsMargins(0, 0, 0, 0)
-            bl.setSpacing(4)
-            lbl = QLabel(label)
-            lbl.setStyleSheet("color: #1e293b; font-weight: bold; font-size: 12px;")
-            ed = QPlainTextEdit()
-            ed.setPlaceholderText("쉼표(,) 또는 줄바꿈으로 단어를 입력하세요.")
-            self.forbidden_editors[key] = ed
-            bl.addWidget(lbl)
-            bl.addWidget(ed, 1)
-            grid.addWidget(box, r, c)
+        for idx, (attr, title, desc) in enumerate(specs):
+            card, chk = _make_toggle_card(title, desc)
+            setattr(self, attr, chk)
+            grid.addWidget(card, idx // 2, idx % 2)
         lay.addLayout(grid, 1)
         return w
 
-    def _build_allowed_tab(self) -> QWidget:
+    def _build_advanced_exceptions_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(4, 4, 4, 4)
+        lay.setContentsMargins(6, 6, 6, 6)
         lay.setSpacing(8)
+
+        self.chk_use_custom_dict = ModernCheckBox("사용자 추가 사전 사용 (기본 꺼짐 — 꺼 두어도 모든 핵심 점검이 동작합니다)")
+        self.chk_use_custom_dict.setFont(QFont("맑은 고딕", 10, QFont.Weight.Bold))
+        self.chk_use_custom_dict.toggled.connect(self._sync_custom_dict_enabled)
+        lay.addWidget(self.chk_use_custom_dict)
+
         note = QLabel(
-            "• 생기부는 한글 입력이 원칙이며, 일반화된 명사(CEO, PD, UCC, IT, POP, CF, TV, PAPS, SNS, PPT 등), 단위(cm, kg 등), 외국인 성명·도로명 주소·도서/저자명만 예외적으로 영문 입력이 가능합니다."
+            "• 일반적인 점검에는 이 탭을 켤 필요가 없습니다. 학교만의 특수 약어나 추가 금칙어를 별도로 관리하고 싶을 때만 켜세요."
         )
         note.setWordWrap(True)
-        note.setStyleSheet("color: #475569; font-size: 11.5px;")
+        note.setStyleSheet("color: #64748b; font-size: 11.5px;")
         lay.addWidget(note)
 
-        l1 = QLabel("허용 일반화 영문 명사 (학교 기준에 맞게 추가/삭제)")
+        l1 = QLabel("허용 일반화 영문 명사 (항상 적용 · 예: CEO, PD, PPT, PAPS, SNS 등)")
         l1.setStyleSheet("font-weight: bold; font-size: 12px;")
         self.ed_allowed_eng = QPlainTextEdit()
-        self.ed_allowed_eng.setFixedHeight(78)
+        self.ed_allowed_eng.setFixedHeight(64)
 
-        l2 = QLabel("허용 측정 단위 (숫자 결합 예: 150cm, 50kg, 100m, 2L 자동 허용)")
+        l2 = QLabel("추가 기재 금지어 (위 체크박스를 켠 경우에만 적용)")
         l2.setStyleSheet("font-weight: bold; font-size: 12px;")
-        self.ed_allowed_units = QPlainTextEdit()
-        self.ed_allowed_units.setFixedHeight(68)
+        self.ed_extra_forbidden = QPlainTextEdit()
+        self.ed_extra_forbidden.setFixedHeight(96)
 
-        l3 = QLabel("맞춤법 화이트리스트 (학생 성명은 표에서 자동 제외 · 학교 특색 교육 용어만 입력)")
+        l3 = QLabel("추가 맞춤법 예외 단어 (위 체크박스를 켠 경우에만 적용 · 학생명/동아리명/임원기록은 자동 제외)")
         l3.setStyleSheet("font-weight: bold; font-size: 12px;")
         self.ed_whitelist = QPlainTextEdit()
 
         lay.addWidget(l1)
         lay.addWidget(self.ed_allowed_eng)
         lay.addWidget(l2)
-        lay.addWidget(self.ed_allowed_units)
+        lay.addWidget(self.ed_extra_forbidden)
         lay.addWidget(l3)
         lay.addWidget(self.ed_whitelist, 1)
         return w
 
-    def _build_behavior_tab(self) -> QWidget:
-        w = QWidget()
-        lay = QVBoxLayout(w)
-        lay.setContentsMargins(4, 4, 4, 4)
-        lay.setSpacing(8)
-        note = QLabel(
-            "• [행동특성 및 종합의견] 열에 학생의 부정적인 행동특성을 입력하는 경우 누가기록이 필수입니다.\n"
-            "• 아래 키워드가 [행동특성 및 종합의견] 셀에서 감지되면 검토 화면과 엑셀 리포트에 '누가기록 확인' 안내를 표시합니다."
-        )
-        note.setWordWrap(True)
-        note.setStyleSheet("color: #9a3412; font-size: 12px; background: #fff7ed; border: 1px solid #fed7aa; border-radius: 8px; padding: 10px;")
-        lay.addWidget(note)
-
-        lbl = QLabel("부정적 행동특성 감지 키워드 (쉼표 또는 줄바꿈 구분)")
-        lbl.setStyleSheet("font-weight: bold; font-size: 12px;")
-        self.ed_neg_behavior = QPlainTextEdit()
-        lay.addWidget(lbl)
-        lay.addWidget(self.ed_neg_behavior, 1)
-        return w
-
-    def _build_rules_toggle_tab(self) -> QWidget:
-        w = QWidget()
-        lay = QVBoxLayout(w)
-        lay.setContentsMargins(8, 8, 8, 8)
-        lay.setSpacing(12)
-
-        def _add_rule_card(title: str, desc: str) -> ModernCheckBox:
-            card = QFrame()
-            card.setStyleSheet("QFrame { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; }")
-            cl = QVBoxLayout(card)
-            cl.setContentsMargins(14, 10, 14, 10)
-            cl.setSpacing(3)
-            chk = ModernCheckBox(title)
-            chk.setFont(QFont("맑은 고딕", 10, QFont.Weight.Bold))
-            dl = QLabel(desc)
-            dl.setWordWrap(True)
-            dl.setStyleSheet("color: #475569; font-size: 11.5px; padding-left: 28px; border: none; background: transparent;")
-            cl.addWidget(chk)
-            cl.addWidget(dl)
-            lay.addWidget(card)
-            return chk
-
-        self.chk_rule_nominal = _add_rule_card(
-            "명사형 어미 종결 검사",
-            "서술형 문장이 명사형 어미(~함., ~임., ~앎., ~만듦. 등) 대신 서술형(~다., ~요., ~습니다.)으로 끝난 경우를 포착합니다.",
-        )
-        self.chk_rule_english = _add_rule_card(
-            "한글 입력 원칙 · 영문 표기 제한 검사",
-            "허용 영문 명사(CEO, PD, PPT 등)·단위(cm, kg 등) 외의 영문 단어가 나오면 예외 해당 여부를 확인하도록 안내합니다.",
-        )
-        self.chk_rule_symbols = _add_rule_card(
-            "특수문자 · 수학/도형 기호 지양 검사",
-            "수학 기호(+×÷=)와 도형·장식 기호(○△□★※ 등)를 포착해 한글 표현(소수의 나눗셈, 동그라미·세모·네모)으로 바꾸도록 안내합니다.",
-        )
-        self.chk_rule_behavior = _add_rule_card(
-            "[행동특성 및 종합의견] 부정적 행동특성 누가기록 필수 알림",
-            "행동특성 및 종합의견 열에서 부정적 행동특성 표현이 감지되면 누가기록 작성 여부를 확인하도록 강조 표시합니다.",
-        )
-        self.chk_rule_forbidden = _add_rule_card(
-            "생기부 전 항목 기재 금지어 검사",
-            "대학명·기관명·상호명·수상실적·인증시험·강사명 등을 포착합니다. (교육부·교육청 소속기관 및 봉사활동 실적 장소 자동 예외)",
-        )
-        lay.addStretch()
-        return w
+    def _sync_custom_dict_enabled(self, enabled: bool) -> None:
+        self.ed_extra_forbidden.setEnabled(enabled)
+        self.ed_whitelist.setEnabled(enabled)
 
     def _load_into_fields(self, settings: AppSettings) -> None:
-        for key, ed in self.forbidden_editors.items():
-            words = settings.forbidden_categories.get(key, [])
-            ed.setPlainText(", ".join(words))
-        self.ed_allowed_eng.setPlainText(", ".join(settings.allowed_english_nouns))
-        self.ed_allowed_units.setPlainText(", ".join(settings.allowed_units))
-        self.ed_whitelist.setPlainText(", ".join(settings.whitelist_words))
-        self.ed_neg_behavior.setPlainText(", ".join(settings.negative_behavior_words))
+        idx_lv = self.cmb_school_level.findData(settings.school_level)
+        if idx_lv >= 0:
+            self.cmb_school_level.setCurrentIndex(idx_lv)
+        idx_sep = self.cmb_officer_sep.findData(settings.officer_separator_pref)
+        if idx_sep >= 0:
+            self.cmb_officer_sep.setCurrentIndex(idx_sep)
 
+        self.chk_excl_volunteer.setChecked(settings.exclude_volunteer_all)
+        self.chk_excl_clubs.setChecked(settings.exclude_club_names)
+        self.chk_merge_splits.setChecked(settings.merge_split_table_cells)
+        self.chk_apply_rules_hwpx.setChecked(settings.apply_selected_rule_issues)
+
+        self.chk_rule_officer.setChecked(settings.check_officer_records)
+        self.chk_rule_cross_name.setChecked(settings.check_cross_student_names)
+        self.chk_rule_grammar.setChecked(settings.check_korean_grammar_local)
         self.chk_rule_nominal.setChecked(settings.check_nominal_ending)
+        self.chk_rule_forbidden.setChecked(settings.check_forbidden_words)
+        self.chk_rule_behavior.setChecked(settings.check_negative_behavior)
         self.chk_rule_english.setChecked(settings.check_english_limit)
         self.chk_rule_symbols.setChecked(settings.check_special_chars)
-        self.chk_rule_behavior.setChecked(settings.check_negative_behavior)
-        self.chk_rule_forbidden.setChecked(settings.check_forbidden_words)
+        self.chk_rule_punct.setChecked(settings.check_punctuation_integrity)
+        self.chk_rule_bytes_dup.setChecked(settings.check_byte_limit or settings.check_duplicates)
+
+        self.chk_use_custom_dict.setChecked(settings.use_custom_dictionaries)
+        self.ed_allowed_eng.setPlainText(", ".join(settings.allowed_english_nouns))
+        self.ed_extra_forbidden.setPlainText(", ".join(settings.all_forbidden_words()))
+        self.ed_whitelist.setPlainText(", ".join(settings.whitelist_words))
+        self._sync_custom_dict_enabled(settings.use_custom_dictionaries)
 
     def _collect_settings(self) -> AppSettings:
-        cats = {key: _parse_user_word_list(ed.toPlainText()) for key, ed in self.forbidden_editors.items()}
+        extra_fw_list = _parse_user_word_list(self.ed_extra_forbidden.toPlainText())
+        cats = dict(self._orig_settings.forbidden_categories)
+        if self.chk_use_custom_dict.isChecked():
+            cats = {"사용자 추가 금지어": extra_fw_list}
+        bytes_dup = self.chk_rule_bytes_dup.isChecked()
         return AppSettings(
             setup_completed=True,
+            use_custom_dictionaries=self.chk_use_custom_dict.isChecked(),
+            school_level=str(self.cmb_school_level.currentData() or "high"),
+            officer_separator_pref=str(self.cmb_officer_sep.currentData() or "auto"),
+            exclude_volunteer_all=self.chk_excl_volunteer.isChecked(),
+            exclude_club_names=self.chk_excl_clubs.isChecked(),
             forbidden_categories=cats,
             allowed_english_nouns=_parse_user_word_list(self.ed_allowed_eng.toPlainText()),
-            allowed_units=_parse_user_word_list(self.ed_allowed_units.toPlainText()),
+            allowed_units=list(self._orig_settings.allowed_units),
             whitelist_words=_parse_user_word_list(self.ed_whitelist.toPlainText()),
-            negative_behavior_words=_parse_user_word_list(self.ed_neg_behavior.toPlainText()),
+            negative_behavior_words=list(self._orig_settings.negative_behavior_words),
             check_nominal_ending=self.chk_rule_nominal.isChecked(),
             check_english_limit=self.chk_rule_english.isChecked(),
             check_special_chars=self.chk_rule_symbols.isChecked(),
             check_negative_behavior=self.chk_rule_behavior.isChecked(),
             check_forbidden_words=self.chk_rule_forbidden.isChecked(),
+            check_officer_records=self.chk_rule_officer.isChecked(),
+            check_cross_student_names=self.chk_rule_cross_name.isChecked(),
+            check_korean_grammar_local=self.chk_rule_grammar.isChecked(),
+            check_byte_limit=bytes_dup,
+            check_duplicates=bytes_dup,
+            check_punctuation_integrity=self.chk_rule_punct.isChecked(),
+            merge_split_table_cells=self.chk_merge_splits.isChecked(),
+            apply_selected_rule_issues=self.chk_apply_rules_hwpx.isChecked(),
         )
 
     def _reset_to_defaults(self) -> None:
         self._load_into_fields(AppSettings.defaults(setup_completed=True))
-
-    def _accept_with_defaults(self) -> None:
-        self.result_settings = AppSettings.defaults(setup_completed=True)
-        save_app_settings(self.result_settings)
-        self.accept()
 
     def _on_save(self) -> None:
         self.result_settings = self._collect_settings()
@@ -740,7 +757,7 @@ class ScanWorkerThread(QThread):
         self.files = files
         self.options = options
         self.cancel_event = threading.Event()
-        self._active_engine: HancomSpellEngine | None = None
+        self._active_engine: EngineLike | None = None
 
     def request_cancel(self) -> None:
         self.cancel_event.set()
@@ -758,39 +775,43 @@ class ScanWorkerThread(QThread):
         failures: list[tuple[str, str]] = []
         total = len(self.files)
 
+        shared_engine: EngineLike | None = None
         try:
-            with HancomSpellEngine(stealth=self.options.stealth_background) as shared_engine:
-                self._active_engine = shared_engine
+            shared_engine = create_best_engine(self.options)
+            self._active_engine = shared_engine
+            for idx, fpath in enumerate(self.files, start=1):
+                if self.cancel_event.is_set():
+                    break
+
+                def on_prog(pct: int, msg: str, _idx: int = idx, _name: str = fpath.name) -> None:
+                    overall = int(((_idx - 1) * 100 + pct) / max(1, total))
+                    self.progress_changed.emit(overall, f"[{_idx}/{total}] {_name} — {msg}")
+
                 try:
-                    for idx, fpath in enumerate(self.files, start=1):
-                        if self.cancel_event.is_set():
-                            break
-
-                        def on_prog(pct: int, msg: str, _idx: int = idx, _name: str = fpath.name) -> None:
-                            overall = int(((_idx - 1) * 100 + pct) / max(1, total))
-                            self.progress_changed.emit(overall, f"[{_idx}/{total}] {_name} — {msg}")
-
-                        try:
-                            sr = scan_document_pipeline(
-                                source_path=fpath,
-                                options=self.options,
-                                progress_cb=on_prog,
-                                cancel_event=self.cancel_event,
-                                engine=shared_engine,
-                            )
-                            scans.append(sr)
-                        except Exception as exc:
-                            failures.append((fpath.name, f"{type(exc).__name__}: {exc}"))
-                finally:
-                    self._active_engine = None
+                    sr = scan_document_pipeline(
+                        source_path=fpath,
+                        options=self.options,
+                        progress_cb=on_prog,
+                        cancel_event=self.cancel_event,
+                        engine=shared_engine,
+                    )
+                    scans.append(sr)
+                except Exception as exc:
+                    failures.append((fpath.name, f"{type(exc).__name__}: {exc}"))
         except Exception as exc:
             failures.append(("한컴오피스 엔진 시작 오류", f"{type(exc).__name__}: {exc}"))
         finally:
+            self._active_engine = None
+            if shared_engine is not None:
+                try:
+                    shared_engine.close()
+                except Exception:
+                    pass
             self.all_scanned.emit(scans, failures)
 
 
 class ApplyWorkerThread(QThread):
-    """Stage 2 Worker: Applies ONLY checked issues in headless COM with full exception recovery."""
+    """Stage 2 Worker: Applies ONLY checked issues via COM or Pure OWPML XML Writer with full recovery."""
 
     progress_changed = Signal(int, str)
     file_done = Signal(int, object)
@@ -801,7 +822,7 @@ class ApplyWorkerThread(QThread):
         super().__init__()
         self.scans = scans
         self.options = options
-        self._active_engine: HancomSpellEngine | None = None
+        self._active_engine: EngineLike | None = None
 
     def force_cleanup_hwp(self) -> None:
         eng = self._active_engine
@@ -816,32 +837,41 @@ class ApplyWorkerThread(QThread):
         fatal_error = ""
         total = len(self.scans)
 
+        need_com = any(sc.engine_mode == "COM 고속 모드" for sc in self.scans)
+        shared_engine: EngineLike | None = None
         try:
-            with HancomSpellEngine(stealth=self.options.stealth_background) as shared_engine:
+            if need_com:
+                shared_engine = create_best_engine(self.options)
                 self._active_engine = shared_engine
+            for row_idx, scan in enumerate(self.scans):
+                num = row_idx + 1
+
+                def on_prog(pct: int, msg: str, _num: int = num, _name: str = scan.source_path.name) -> None:
+                    overall = int(((_num - 1) * 100 + pct) / max(1, total))
+                    self.progress_changed.emit(overall, f"[{_num}/{total}] {_name} — {msg}")
+
                 try:
-                    for row_idx, scan in enumerate(self.scans):
-                        num = row_idx + 1
-
-                        def on_prog(pct: int, msg: str, _num: int = num, _name: str = scan.source_path.name) -> None:
-                            overall = int(((_num - 1) * 100 + pct) / max(1, total))
-                            self.progress_changed.emit(overall, f"[{_num}/{total}] {_name} — {msg}")
-
-                        try:
-                            res = apply_scan_result(
-                                scan, options=self.options, progress_cb=on_prog, engine=shared_engine
-                            )
-                            results.append(res)
-                            self.file_done.emit(row_idx, res)
-                        except Exception as exc:
-                            fail_count += 1
-                            self.file_failed.emit(row_idx, scan.source_path.name, f"{type(exc).__name__}: {exc}")
-                finally:
-                    self._active_engine = None
+                    res = apply_scan_result(
+                        scan,
+                        options=self.options,
+                        progress_cb=on_prog,
+                        engine=shared_engine if scan.engine_mode == "COM 고속 모드" else None,
+                    )
+                    results.append(res)
+                    self.file_done.emit(row_idx, res)
+                except Exception as exc:
+                    fail_count += 1
+                    self.file_failed.emit(row_idx, scan.source_path.name, f"{type(exc).__name__}: {exc}")
         except Exception as exc:
             fatal_error = f"한컴오피스 엔진 시작 오류: {type(exc).__name__}: {exc}"
             fail_count = max(fail_count, total - len(results))
         finally:
+            self._active_engine = None
+            if shared_engine is not None:
+                try:
+                    shared_engine.close()
+                except Exception:
+                    pass
             self.all_applied.emit(results, fail_count, fatal_error)
 
 
@@ -867,26 +897,21 @@ class MainWindow(QMainWindow):
         self._files: list[Path] = []
         self._scans: list[ScanResult] = []
         self._review_rows: list[tuple[ScanResult, SpellIssue]] = []
-        self._all_local_rules: list[tuple[str, object]] = []
+        self._all_local_rules: list[tuple[str, LocalRuleIssue]] = []
+        self._visible_rule_rows: list[tuple[str, LocalRuleIssue]] = []
+        self._all_officer_records: list[tuple[str, OfficerRecord]] = []
         self._row_results: dict[int, CheckResult] = {}
         self._last_results: list[CheckResult] = []
         self._scan_worker: ScanWorkerThread | None = None
         self._apply_worker: ApplyWorkerThread | None = None
         self._populating_table = False
+        self._populating_rule_table = False
 
         self._build_ui()
         self._refresh_rules_summary()
         self._check_environment()
         if initial_files:
             self._add_files(_collect_hwp_paths(initial_files))
-
-        # Show first-run initial setup wizard once the window appears
-        if (
-            not self._settings.setup_completed
-            and not self._skip_initial_setup
-            and os.environ.get("QT_QPA_PLATFORM") != "offscreen"
-        ):
-            QTimer.singleShot(120, self._open_initial_setup_wizard)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         for w in (self._scan_worker, self._apply_worker):
@@ -1085,21 +1110,24 @@ class MainWindow(QMainWindow):
         left_box.setSpacing(2)
         title_lbl = QLabel("학교생활기록부 오탈자 · 기재요령 점검기")
         title_lbl.setStyleSheet("color: #0f172a; font-size: 17px; font-weight: bold; border: none; background: transparent;")
-        sub_lbl = QLabel("100% 오프라인 · AI/외부 API 없음 · 한글 백그라운드 분석 · 생기부 5대 기재요령 점검")
+        sub_lbl = QLabel("100% 오프라인 · AI/외부 API 없음 · 탈사용자사전 정밀 점검 · 임원 기간 검증 · 봉사/동아리명 자동 제외")
         sub_lbl.setStyleSheet("color: #64748b; font-size: 12px; border: none; background: transparent;")
         left_box.addWidget(title_lbl)
         left_box.addWidget(sub_lbl)
         h_layout.addLayout(left_box, 1)
 
-        self.btn_settings = QPushButton("⚙ 규칙·금칙어 설정")
+        self.btn_settings = QPushButton("⚙ 점검 규칙 설정")
         self.btn_settings.setObjectName("settingsBtn")
         self.btn_settings.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_settings.clicked.connect(self._open_settings_dialog)
         h_layout.addWidget(self.btn_settings, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self.env_lbl = QLabel("환경 진단 중...")
+        self.env_lbl = QPushButton("환경 진단 중...")
+        self.env_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.env_lbl.setToolTip("클릭하여 한컴오피스 호환 모드 진단 및 COM 연결 복구 안내를 확인합니다.")
+        self.env_lbl.clicked.connect(self._open_env_diagnostics)
         self.env_lbl.setStyleSheet(
-            "QLabel { background: #fef3c7; color: #92400e; border: 1px solid #fde68a;"
+            "QPushButton { background: #fef3c7; color: #92400e; border: 1px solid #fde68a;"
             " border-radius: 12px; padding: 5px 12px; font-size: 11.5px; font-weight: bold; }"
         )
         h_layout.addWidget(self.env_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -1286,6 +1314,15 @@ class MainWindow(QMainWindow):
         self.partial_banner.setVisible(False)
         layout.addWidget(self.partial_banner)
 
+        # Subtle notice banner when PC's Hancom Hangul has a personal user dictionary
+        self.udic_banner = QLabel("")
+        self.udic_banner.setStyleSheet(
+            "QLabel { background: #eff6ff; color: #1e40af; border: 1px solid #bfdbfe;"
+            " border-radius: 8px; padding: 6px 12px; font-size: 11.5px; }"
+        )
+        self.udic_banner.setVisible(False)
+        layout.addWidget(self.udic_banner)
+
         # Top KPI Summary Strip
         kpi_row = QHBoxLayout()
         kpi_row.setSpacing(8)
@@ -1324,14 +1361,15 @@ class MainWindow(QMainWindow):
         self.flt_kind_combo.addItem(IssueKind.TYPO.value, IssueKind.TYPO.value)
         self.flt_kind_combo.addItem(IssueKind.OBVIOUS_SPACING.value, IssueKind.OBVIOUS_SPACING.value)
         self.flt_kind_combo.addItem(IssueKind.NO_SUGGESTION.value, IssueKind.NO_SUGGESTION.value)
+        self.flt_kind_combo.addItem(IssueKind.REPEATED_TERM.value, IssueKind.REPEATED_TERM.value)
         self.flt_kind_combo.addItem(IssueKind.STYLE_ADVISORY.value, IssueKind.STYLE_ADVISORY.value)
         self.flt_kind_combo.addItem(IssueKind.STRICT_SPACING.value, IssueKind.STRICT_SPACING.value)
-        self.flt_kind_combo.addItem("화이트리스트 제외됨", "__WL__")
-        self.flt_kind_combo.setMinimumWidth(175)
+        self.flt_kind_combo.addItem("자동 제외됨(성명·동아리·임원)", "__WL__")
+        self.flt_kind_combo.setMinimumWidth(185)
         self.flt_kind_combo.currentIndexChanged.connect(self._refresh_review_table)
         flt_row.addWidget(self.flt_kind_combo)
 
-        self.chk_show_strict = ModernCheckBox("단순 띄어쓰기·문체 권고도 보기 (0건)")
+        self.chk_show_strict = ModernCheckBox("단순 띄어쓰기·문체·반복어 보기 (0건)")
         self.chk_show_strict.setChecked(False)
         self.chk_show_strict.toggled.connect(self._refresh_review_table)
         flt_row.addWidget(self.chk_show_strict)
@@ -1354,9 +1392,10 @@ class MainWindow(QMainWindow):
         btn_edit_repl = QPushButton("교정어 바꾸기...")
         btn_edit_repl.setObjectName("subtleBtn")
         btn_edit_repl.clicked.connect(self._edit_selected_replacement)
-        btn_add_wl = QPushButton("화이트리스트 제외 추가")
-        btn_add_wl.setObjectName("subtleBtn")
-        btn_add_wl.clicked.connect(self._whitelist_selected_row)
+        btn_ignore_once = QPushButton("이번 검토 무시 (동일 어휘 해제)")
+        btn_ignore_once.setObjectName("subtleBtn")
+        btn_ignore_once.setToolTip("사용자 사전에 저장하지 않고 현재 분석 결과에서 동일한 어휘만 일괄 해제합니다.")
+        btn_ignore_once.clicked.connect(self._ignore_selected_word_for_session)
 
         hint_lbl = QLabel("팁: 스페이스바(Space)로 빠른 체크 · 교정어 칸 더블클릭으로 직접 수정")
         hint_lbl.setStyleSheet("color: #64748b; font-size: 11.5px; background: transparent;")
@@ -1364,7 +1403,7 @@ class MainWindow(QMainWindow):
         bulk_row.addWidget(btn_all_on)
         bulk_row.addWidget(btn_all_off)
         bulk_row.addWidget(btn_edit_repl)
-        bulk_row.addWidget(btn_add_wl)
+        bulk_row.addWidget(btn_ignore_once)
         bulk_row.addStretch()
         bulk_row.addWidget(hint_lbl)
         flt_layout.addLayout(bulk_row)
@@ -1410,49 +1449,118 @@ class MainWindow(QMainWindow):
         self.review_table.cellDoubleClicked.connect(self._on_review_cell_double_clicked)
         splitter.addWidget(self.review_table)
 
-        # Upgraded 5대 생기부 기재요령 점검 Drawer
+        # Upgraded 2-Subtab Drawer: (1) 기재요령·구조 점검 (with HWPX Highlight+Memo checkboxes!) + (2) 임원기록 기간 대조표
         rule_card = QFrame()
         rule_card.setObjectName("card")
-        rule_card.setMinimumHeight(155)
+        rule_card.setMinimumHeight(185)
         rb_layout = QVBoxLayout(rule_card)
         rb_layout.setContentsMargins(10, 8, 10, 8)
         rb_layout.setSpacing(6)
 
-        rule_hdr_row = QHBoxLayout()
-        self.rule_header_lbl = QLabel("생기부 기재요령 점검 (명사형 · 영문 · 특수문자 · 금지어 · 누가기록 0건)")
-        self.rule_header_lbl.setStyleSheet("color: #1e293b; font-size: 12.5px; font-weight: bold; background: transparent;")
-        self.flt_rule_combo = ModernComboBox()
-        self.flt_rule_combo.setMinimumWidth(145)
-        self.flt_rule_combo.addItem("전체 기재요령", "__ALL__")
-        self.flt_rule_combo.addItem("기재 금지어", "기재 금지어")
-        self.flt_rule_combo.addItem("누가기록 확인", "누가기록 확인")
-        self.flt_rule_combo.addItem("명사형 어미", "명사형 어미")
-        self.flt_rule_combo.addItem("영문 표기", "영문 표기")
-        self.flt_rule_combo.addItem("특수문자 지양", "특수문자 지양")
-        self.flt_rule_combo.currentIndexChanged.connect(self._render_local_rule_table)
-        rule_hdr_row.addWidget(self.rule_header_lbl)
-        rule_hdr_row.addStretch()
-        rule_hdr_row.addWidget(self.flt_rule_combo)
-        rb_layout.addLayout(rule_hdr_row)
+        self.rule_tabs = QTabWidget()
+        self.rule_tabs.setDocumentMode(False)
 
-        self.rule_table = QTableWidget(0, 5)
-        self.rule_table.setHorizontalHeaderLabels(["파일명", "규칙 유형", "위치 / 학생", "감지 표현", "주변 문맥 / 기재요령 안내"])
+        # Subtab A: NEIS structural/guideline findings with checkboxes
+        sub_rules = QWidget()
+        sr_lay = QVBoxLayout(sub_rules)
+        sr_lay.setContentsMargins(4, 4, 4, 4)
+        sr_lay.setSpacing(6)
+
+        rule_hdr_row = QHBoxLayout()
+        rule_hdr_row.setSpacing(6)
+        self.rule_header_lbl = QLabel("생기부 기재요령 · 구조 점검 (표시 0 / 전체 0건 — 체크한 항목은 HWPX 형광펜+메모로 반영)")
+        self.rule_header_lbl.setStyleSheet("color: #1e293b; font-size: 12px; font-weight: bold; background: transparent;")
+
+        btn_rule_high = QPushButton("필수 수정만 선택")
+        btn_rule_high.setObjectName("subtleBtn")
+        btn_rule_high.clicked.connect(self._select_high_rules)
+        btn_rule_none = QPushButton("모두 해제")
+        btn_rule_none.setObjectName("subtleBtn")
+        btn_rule_none.clicked.connect(lambda: self._bulk_set_visible_rules(False))
+
+        self.flt_rule_combo = ModernComboBox()
+        self.flt_rule_combo.setMinimumWidth(155)
+        for label_r, val_r in (
+            ("전체 기재요령", "__ALL__"),
+            ("타 학생 이름 혼입", "타 학생 이름 혼입"),
+            ("임원기록 표기", "임원기록 표기"),
+            ("기재 금지어", "기재 금지어"),
+            ("명사형 어미", "명사형 어미"),
+            ("누가기록 확인", "누가기록 확인"),
+            ("괄호·따옴표 짝", "괄호·따옴표 짝"),
+            ("바이트 초과", "바이트 초과"),
+            ("중복 표현", "중복 표현"),
+            ("영문 표기", "영문 표기"),
+            ("특수문자 지양", "특수문자 지양"),
+            ("시점·날짜 확인", "시점·날짜 확인"),
+        ):
+            self.flt_rule_combo.addItem(label_r, val_r)
+        self.flt_rule_combo.currentIndexChanged.connect(self._render_local_rule_table)
+
+        rule_hdr_row.addWidget(self.rule_header_lbl, 1)
+        rule_hdr_row.addWidget(btn_rule_high)
+        rule_hdr_row.addWidget(btn_rule_none)
+        rule_hdr_row.addWidget(self.flt_rule_combo)
+        sr_lay.addLayout(rule_hdr_row)
+
+        self.rule_table = QTableWidget(0, 7)
+        self.rule_table.setHorizontalHeaderLabels(
+            ["표시", "파일명", "심각도", "규칙 유형", "위치 / 학생", "감지 표현", "주변 문맥 / 기재요령 안내"]
+        )
         self.rule_table.setShowGrid(False)
         self.rule_table.setWordWrap(False)
+        self.rule_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.rule_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.rule_table.verticalHeader().setVisible(False)
         self.rule_table.verticalHeader().setDefaultSectionSize(36)
         rlh = self.rule_table.horizontalHeader()
-        rlh.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
-        rlh.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
-        self.rule_table.setColumnWidth(0, 125)
-        self.rule_table.setColumnWidth(1, 112)
-        self.rule_table.setColumnWidth(2, 185)
-        self.rule_table.setColumnWidth(3, 125)
-        rb_layout.addWidget(self.rule_table)
+        rlh.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        rlh.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        rlh.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        rlh.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+        self.rule_table.setColumnWidth(0, 50)
+        self.rule_table.setColumnWidth(1, 108)
+        self.rule_table.setColumnWidth(2, 82)
+        self.rule_table.setColumnWidth(3, 122)
+        self.rule_table.setColumnWidth(4, 165)
+        self.rule_table.setColumnWidth(5, 130)
+        sr_lay.addWidget(self.rule_table)
+
+        # Subtab B: Class-wide Officer Record Period Audit Table
+        sub_off = QWidget()
+        so_lay = QVBoxLayout(sub_off)
+        so_lay.setContentsMargins(4, 4, 4, 4)
+        so_lay.setSpacing(6)
+        self.officer_header_lbl = QLabel("임원기록 기간 일괄 대조표 (0건 — 임원 명칭·기간은 오탈자에서 제외되고 여기서 기간·표기를 일괄 확인합니다)")
+        self.officer_header_lbl.setStyleSheet("color: #1e293b; font-size: 12px; font-weight: bold; background: transparent;")
+        so_lay.addWidget(self.officer_header_lbl)
+
+        self.officer_table = QTableWidget(0, 7)
+        self.officer_table.setHorizontalHeaderLabels(
+            ["파일명", "학생명", "위치", "임원 명칭", "기재된 기간", "검증 상태", "확인 사항 / 문맥"]
+        )
+        self.officer_table.setShowGrid(False)
+        self.officer_table.setWordWrap(False)
+        self.officer_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.officer_table.verticalHeader().setVisible(False)
+        self.officer_table.verticalHeader().setDefaultSectionSize(36)
+        oh = self.officer_table.horizontalHeader()
+        oh.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        oh.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+        self.officer_table.setColumnWidth(0, 110)
+        self.officer_table.setColumnWidth(1, 86)
+        self.officer_table.setColumnWidth(2, 165)
+        self.officer_table.setColumnWidth(3, 145)
+        self.officer_table.setColumnWidth(4, 175)
+        self.officer_table.setColumnWidth(5, 86)
+        so_lay.addWidget(self.officer_table)
+
+        self.rule_tabs.addTab(sub_rules, "기재요령 · 구조 점검 (0)")
+        self.rule_tabs.addTab(sub_off, "임원기록 기간 대조표 (0)")
+        rb_layout.addWidget(self.rule_tabs)
         splitter.addWidget(rule_card)
 
-        splitter.setSizes([355, 185])
+        splitter.setSizes([335, 220])
         layout.addWidget(splitter, 1)
 
         # Bottom Apply Action Bar
@@ -1590,15 +1698,22 @@ class MainWindow(QMainWindow):
         s = self._settings
         active_rules = sum(
             1 for flag in (
+                s.check_officer_records,
+                s.check_cross_student_names,
+                s.check_korean_grammar_local,
                 s.check_nominal_ending,
+                s.check_forbidden_words,
+                s.check_negative_behavior,
                 s.check_english_limit,
                 s.check_special_chars,
-                s.check_negative_behavior,
-                s.check_forbidden_words,
+                s.check_punctuation_integrity,
+                s.check_byte_limit or s.check_duplicates,
             ) if flag
         )
+        lv_map = {"elementary": "초등", "middle": "중등", "high": "고등"}
+        dict_tag = "추가 사전 ON" if s.use_custom_dictionaries else "사전 0% 자동 모드"
         self.rules_summary_lbl.setText(
-            f"금지어 {len(s.all_forbidden_words())}개 · 허용영문 {len(s.allowed_english_nouns)}개 · 기재요령 {active_rules}/5 활성"
+            f"{lv_map.get(s.school_level, '고등')} · {dict_tag} · 정밀 규칙 {active_rules}/10 활성"
         )
 
     def _open_initial_setup_wizard(self) -> None:
@@ -1623,19 +1738,79 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     def _check_environment(self) -> None:
         info = detect_hancom_installation()
-        if info["com_registered"]:
+        self._last_env_info = info
+        status = str(info.get("status", ""))
+        prod = str(info.get("product_name") or "한컴오피스")
+        if status == HancomStatus.COM_READY.value:
             sec = "보안모듈 정상" if info["security_module_ok"] else "보안모듈 미등록"
-            self.env_lbl.setText(f"● 한컴오피스 연결됨 · {sec}")
+            self.env_lbl.setText(f"● {prod} 연결됨 · {sec}")
             self.env_lbl.setStyleSheet(
-                "QLabel { background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0;"
+                "QPushButton { background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0;"
                 " border-radius: 12px; padding: 5px 12px; font-size: 11.5px; font-weight: bold; }"
+                "QPushButton:hover { background: #d1fae5; }"
+            )
+        elif status in (HancomStatus.EXE_ONLY_NO_COM.value, HancomStatus.COM_BROKEN_PATH.value):
+            self.env_lbl.setText(f"● {prod} · 호환(No-COM) 모드 (진단)")
+            self.env_lbl.setStyleSheet(
+                "QPushButton { background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe;"
+                " border-radius: 12px; padding: 5px 12px; font-size: 11.5px; font-weight: bold; }"
+                "QPushButton:hover { background: #dbeafe; }"
             )
         else:
-            self.env_lbl.setText("● 한컴오피스 미감지")
+            self.env_lbl.setText("● 한컴 미설치 · 로컬 규칙 모드 (진단)")
             self.env_lbl.setStyleSheet(
-                "QLabel { background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca;"
+                "QPushButton { background: #fffbeb; color: #b45309; border: 1px solid #fde68a;"
                 " border-radius: 12px; padding: 5px 12px; font-size: 11.5px; font-weight: bold; }"
+                "QPushButton:hover { background: #fef3c7; }"
             )
+
+    def _open_env_diagnostics(self) -> None:
+        info = detect_hancom_installation()
+        self._last_env_info = info
+        self._check_environment()
+
+        lines = [
+            f"• 종합 상태: {info['summary']}",
+            f"• 감지된 한컴오피스: {info['product_name'] or '미설치'} (버전 {info['file_version'] or '-'})",
+            f"• 실행 파일(Hwp.exe): {info['exe_path'] or '없음'}",
+            f"• COM 오토메이션: {'정상 등록됨 (' + str(info['prog_id']) + ')' if info['com_registered'] else '미등록 / 유실'}",
+            f"• 보안 모듈: {info['security_module_detail']}",
+            f"• 한컴 PC 사용자 사전: {info.get('user_dict_summary', '-')}",
+            f"• 오프라인 형태소 분석기(Kiwi): {'활성 (조사·문법 독립 보완 ON)' if get_kiwi() is not None else '미설치 (규칙 폴백)'}",
+        ]
+        legacy_dirs = info.get("legacy_conflict_dirs") or []
+        if legacy_dirs:
+            lines.append(f"• 구버전 잔여 폴더 감지: {', '.join(legacy_dirs)} (구버전 제거 시 COM 키 유실 원인)")
+
+        if info["status"] in (HancomStatus.EXE_ONLY_NO_COM.value, HancomStatus.COM_BROKEN_PATH.value):
+            lines.append("")
+            lines.append(
+                "※ 별도 복구 없이도 현재 상태에서 [호환(No-COM) 모드]로 .hwpx 파일의 "
+                "한글 자체 맞춤법(F8) · 페이지 잘림 연결 · 5대 기재요령 · 수정표시/형광펜 저장이 모두 정상 동작합니다."
+            )
+
+        msg = QMessageBox(self)
+        msg.setWindowTitle("한컴오피스 호환성 환경 진단")
+        msg.setIcon(QMessageBox.Icon.Information)
+        msg.setText("\n".join(lines))
+
+        repair_btn = None
+        if info["status"] in (HancomStatus.EXE_ONLY_NO_COM.value, HancomStatus.COM_BROKEN_PATH.value):
+            repair_btn = msg.addButton("COM 연결 복구 시도", QMessageBox.ButtonRole.ActionRole)
+        refresh_btn = msg.addButton("다시 확인", QMessageBox.ButtonRole.ActionRole)
+        msg.addButton("닫기", QMessageBox.ButtonRole.AcceptRole)
+        msg.exec()
+
+        clicked = msg.clickedButton()
+        if repair_btn is not None and clicked == repair_btn:
+            ok, detail = launch_hancom_com_repair(
+                exe_path=str(info.get("exe_path") or ""),
+                hconfig_path=str(info.get("hconfig_path") or ""),
+            )
+            QMessageBox.information(self, "COM 연결 복구 안내", detail)
+            self._check_environment()
+        elif clicked == refresh_btn:
+            self._check_environment()
 
     def _refresh_file_count(self) -> None:
         cnt = len(self._files)
@@ -1701,6 +1876,11 @@ class MainWindow(QMainWindow):
             s.check_special_chars,
             s.check_negative_behavior,
             s.check_forbidden_words,
+            s.check_officer_records,
+            s.check_cross_student_names,
+            s.check_byte_limit,
+            s.check_duplicates,
+            s.check_punctuation_integrity,
         ))
         return CheckOptions(
             mark_mode=MarkMode(self.mode_combo.currentData()),
@@ -1708,16 +1888,29 @@ class MainWindow(QMainWindow):
             auto_extract_student_names=True,
             enable_local_rules=any_rule_enabled,
             generate_xlsx_report=self.chk_xlsx.isChecked(),
-            whitelist_words=list(s.whitelist_words),
-            forbidden_words=s.all_forbidden_words(),
+            merge_split_table_cells=s.merge_split_table_cells,
+            school_level=s.school_level,
+            officer_separator_pref=s.officer_separator_pref,
+            exclude_volunteer_all=s.exclude_volunteer_all,
+            exclude_club_names=s.exclude_club_names,
+            use_custom_dictionaries=s.use_custom_dictionaries,
+            whitelist_words=list(s.whitelist_words) if s.use_custom_dictionaries else [],
+            forbidden_words=s.all_forbidden_words() if s.use_custom_dictionaries else [],
             allowed_english_nouns=list(s.allowed_english_nouns),
             allowed_units=list(s.allowed_units),
-            negative_behavior_words=list(s.negative_behavior_words),
+            negative_behavior_words=list(s.negative_behavior_words) if s.use_custom_dictionaries else [],
             check_nominal_ending=s.check_nominal_ending,
             check_english_limit=s.check_english_limit,
             check_special_chars=s.check_special_chars,
             check_negative_behavior=s.check_negative_behavior,
             check_forbidden_words=s.check_forbidden_words,
+            check_officer_records=s.check_officer_records,
+            check_cross_student_names=s.check_cross_student_names,
+            check_korean_grammar_local=s.check_korean_grammar_local,
+            check_byte_limit=s.check_byte_limit,
+            check_duplicates=s.check_duplicates,
+            check_punctuation_integrity=s.check_punctuation_integrity,
+            apply_selected_rule_issues=s.apply_selected_rule_issues,
             output_dir=Path(out_dir_str) if out_dir_str else None,
             stealth_background=True,
         )
@@ -1775,6 +1968,9 @@ class MainWindow(QMainWindow):
             )
 
         self.partial_banner.setVisible(any(s.cancelled for s in scans))
+        udic_notice = next((s.hancom_user_dict_notice for s in scans if s.hancom_user_dict_notice), "")
+        self.udic_banner.setText(f"ℹ {udic_notice}" if udic_notice else "")
+        self.udic_banner.setVisible(bool(udic_notice))
 
         self.flt_file_combo.blockSignals(True)
         self.flt_file_combo.clear()
@@ -1795,24 +1991,30 @@ class MainWindow(QMainWindow):
         total_sel = sum(s.count_selected for s in scans)
         total_hid = sum(s.count_relaxed_hidden for s in scans)
         total_rules = sum(len(s.local_rule_issues) for s in scans)
+        total_off = sum(len(s.officer_records) for s in scans)
         self.tabs.setTabText(1, f"2. 수정 내용 검토 ({total_sel})")
         self.status_lbl.setText(
-            f"분석 완료 ({len(scans)}개 파일) — 적용 추천 {total_sel}건 · 유연 숨김 {total_hid}건 · 기재요령 점검 {total_rules}건"
+            f"분석 완료 ({len(scans)}개 파일) — 적용 추천 {total_sel}건 · 유연 숨김 {total_hid}건 · "
+            f"기재요령 {total_rules}건 · 임원기록 {total_off}건"
         )
         self.tabs.setCurrentIndex(1)
 
     # ------------------------------------------------------------------
-    # Tab 2: Review & 5대 생기부 기재요령 Drawer Helpers
+    # Tab 2: Review, Structural NEIS Rules (with HWPX checkboxes) & Officer Period Audit Table
     # ------------------------------------------------------------------
     def _populate_local_rule_table(self) -> None:
         self._all_local_rules = []
+        self._all_officer_records = []
         for sr in self._scans:
             for r in sr.local_rule_issues:
                 self._all_local_rules.append((sr.source_path.name, r))
+            for o in sr.officer_records:
+                self._all_officer_records.append((sr.source_path.name, o))
         self.flt_rule_combo.blockSignals(True)
         self.flt_rule_combo.setCurrentIndex(0)
         self.flt_rule_combo.blockSignals(False)
         self._render_local_rule_table()
+        self._render_officer_table()
 
     def _render_local_rule_table(self) -> None:
         rule_flt = self.flt_rule_combo.currentData()
@@ -1821,29 +2023,104 @@ class MainWindow(QMainWindow):
             for fn, r in self._all_local_rules
             if rule_flt == "__ALL__" or r.rule_type == rule_flt
         ]
+        self._visible_rule_rows = rows
+        sel_cnt = sum(1 for _, r in self._all_local_rules if r.selected)
+        self.rule_tabs.setTabText(0, f"기재요령 · 구조 점검 ({len(self._all_local_rules)})")
         self.rule_header_lbl.setText(
-            f"생기부 기재요령 점검 (명사형 · 영문 · 특수문자 · 금지어 · 누가기록 — 표시 {len(rows)} / 전체 {len(self._all_local_rules)}건)"
+            f"기재요령 · 구조 점검 — 표시 {len(rows)} / 전체 {len(self._all_local_rules)}건 (HWPX 형광펜 선택 {sel_cnt}건)"
         )
+        sev_palette = {
+            RuleSeverity.HIGH: ("#fef2f2", "#b91c1c", "#fecaca"),
+            RuleSeverity.MEDIUM: ("#fff7ed", "#c2410c", "#fed7aa"),
+            RuleSeverity.LOW: ("#f1f5f9", "#475569", "#cbd5e1"),
+        }
         rule_palette = {
+            "타 학생 이름 혼입": ("#fee2e2", "#991b1b", "#fca5a5"),
             "기재 금지어": ("#fef2f2", "#b91c1c", "#fecaca"),
+            "임원기록 표기": ("#eef2ff", "#3730a3", "#c7d2fe"),
+            "괄호·따옴표 짝": ("#fef3c7", "#92400e", "#fcd34d"),
+            "바이트 초과": ("#fee2e2", "#b91c1c", "#fecaca"),
             "누가기록 확인": ("#fff7ed", "#c2410c", "#fed7aa"),
             "특수문자 지양": ("#f5f3ff", "#6d28d9", "#ddd6fe"),
             "영문 표기": ("#eff6ff", "#1d4ed8", "#bfdbfe"),
             "명사형 어미": ("#f0fdfa", "#0f766e", "#99f6e4"),
+            "중복 표현": ("#fefce8", "#854d0e", "#fde047"),
+            "시점·날짜 확인": ("#f1f5f9", "#334155", "#cbd5e1"),
         }
+        self._populating_rule_table = True
         self.rule_table.setRowCount(len(rows))
         for i, (fname, r) in enumerate(rows):
-            self.rule_table.setItem(i, 0, QTableWidgetItem(fname))
+            can_mark = bool(r.matched_text and r.rule_type != "바이트 초과")
+            chk_cell = TableCheckCell(i, checked=(r.selected and can_mark), enabled=can_mark)
+            chk_cell.toggled_row.connect(self._on_rule_checkbox_toggled)
+            self.rule_table.setCellWidget(i, 0, chk_cell)
+
+            self.rule_table.setItem(i, 1, QTableWidgetItem(fname))
+            s_bg, s_fg, s_bd = sev_palette.get(r.severity, ("#f1f5f9", "#475569", "#cbd5e1"))
+            self.rule_table.setCellWidget(i, 2, _make_pill_badge(r.severity.value, s_bg, s_fg, s_bd))
+
             bg, fg, bd = rule_palette.get(r.rule_type, ("#f1f5f9", "#475569", "#cbd5e1"))
-            self.rule_table.setCellWidget(i, 1, _make_pill_badge(r.rule_type, bg, fg, bd))
-            self.rule_table.setItem(i, 2, QTableWidgetItem(r.location))
+            self.rule_table.setCellWidget(i, 3, _make_pill_badge(r.rule_type, bg, fg, bd))
+            self.rule_table.setItem(i, 4, QTableWidgetItem(r.location))
             m_it = QTableWidgetItem(r.matched_text)
             m_it.setForeground(QColor("#dc2626"))
-            self.rule_table.setItem(i, 3, m_it)
+            self.rule_table.setItem(i, 5, m_it)
             detail_txt = f"{r.context}  —  {r.recommendation}"
             d_it = QTableWidgetItem(detail_txt)
             d_it.setToolTip(detail_txt)
-            self.rule_table.setItem(i, 4, d_it)
+            self.rule_table.setItem(i, 6, d_it)
+        self._populating_rule_table = False
+
+    def _on_rule_checkbox_toggled(self, row: int, checked: bool) -> None:
+        if self._populating_rule_table:
+            return
+        if 0 <= row < len(self._visible_rule_rows):
+            _, rule_item = self._visible_rule_rows[row]
+            rule_item.selected = checked
+            sel_cnt = sum(1 for _, r in self._all_local_rules if r.selected)
+            self.rule_header_lbl.setText(
+                f"기재요령 · 구조 점검 — 표시 {len(self._visible_rule_rows)} / 전체 {len(self._all_local_rules)}건 (HWPX 형광펜 선택 {sel_cnt}건)"
+            )
+            self._update_selected_summary()
+
+    def _select_high_rules(self) -> None:
+        for _, r in self._visible_rule_rows:
+            if r.matched_text and r.rule_type != "바이트 초과":
+                r.selected = (r.severity == RuleSeverity.HIGH)
+        self._render_local_rule_table()
+        self._update_selected_summary()
+
+    def _bulk_set_visible_rules(self, checked: bool) -> None:
+        for _, r in self._visible_rule_rows:
+            if r.matched_text and r.rule_type != "바이트 초과":
+                r.selected = checked
+        self._render_local_rule_table()
+        self._update_selected_summary()
+
+    def _render_officer_table(self) -> None:
+        rows = self._all_officer_records
+        warn_cnt = sum(1 for _, o in rows if o.status != "정상")
+        self.rule_tabs.setTabText(1, f"임원기록 기간 대조표 ({len(rows)})")
+        self.officer_header_lbl.setText(
+            f"임원기록 기간 일괄 대조표 — 총 {len(rows)}건 (정상 {len(rows) - warn_cnt}건 · 확인 필요 {warn_cnt}건)"
+        )
+        self.officer_table.setRowCount(len(rows))
+        for i, (fname, o) in enumerate(rows):
+            self.officer_table.setItem(i, 0, QTableWidgetItem(fname))
+            self.officer_table.setItem(i, 1, QTableWidgetItem(o.student_name))
+            self.officer_table.setItem(i, 2, QTableWidgetItem(o.location))
+            self.officer_table.setItem(i, 3, QTableWidgetItem(o.role_text))
+            p_it = QTableWidgetItem(o.period_text)
+            p_it.setForeground(QColor("#1e3a8a") if o.status == "정상" else QColor("#dc2626"))
+            self.officer_table.setItem(i, 4, p_it)
+            if o.status == "정상":
+                self.officer_table.setCellWidget(i, 5, _make_pill_badge("정상", "#ecfdf5", "#047857", "#a7f3d0"))
+            else:
+                self.officer_table.setCellWidget(i, 5, _make_pill_badge("확인 필요", "#fef2f2", "#b91c1c", "#fecaca"))
+            detail = " / ".join(o.notes) if o.notes else o.context
+            d_it = QTableWidgetItem(detail)
+            d_it.setToolTip(detail)
+            self.officer_table.setItem(i, 6, d_it)
 
     def _style_review_row(self, row: int, item: SpellIssue, is_wl: bool) -> None:
         active = item.selected and not is_wl
@@ -1882,7 +2159,7 @@ class MainWindow(QMainWindow):
         query = (self.review_search.text() or "").strip().lower()
 
         total_strict_hidden = sum(s.count_relaxed_hidden for s in self._scans)
-        self.chk_show_strict.setText(f"단순 띄어쓰기·문체 권고도 보기 ({total_strict_hidden}건)")
+        self.chk_show_strict.setText(f"단순 띄어쓰기·문체·반복어 보기 ({total_strict_hidden}건)")
 
         visible_pairs: list[tuple[ScanResult, SpellIssue]] = []
         for sr in self._scans:
@@ -1900,12 +2177,13 @@ class MainWindow(QMainWindow):
                         continue
                     if (
                         kind_flt == "__ALL__"
-                        and item.kind in (IssueKind.STRICT_SPACING, IssueKind.STYLE_ADVISORY)
+                        and item.kind in (IssueKind.STRICT_SPACING, IssueKind.STYLE_ADVISORY, IssueKind.REPEATED_TERM)
                         and not show_strict
                     ):
                         continue
                 if query:
-                    hay = f"{sr.source_path.name} {item.student_hint} {item.original_word} {item.selected_replacement} {item.context} {item.help_text}".lower()
+                    orig_q = item.display_original or item.original_word
+                    hay = f"{sr.source_path.name} {item.student_hint} {orig_q} {item.original_word} {item.selected_replacement} {item.context} {item.help_text}".lower()
                     if query not in hay:
                         continue
                 visible_pairs.append((sr, item))
@@ -1918,6 +2196,7 @@ class MainWindow(QMainWindow):
             IssueKind.TYPO: ("심각한 오탈자", "#fef2f2", "#dc2626", "#fecaca"),
             IssueKind.OBVIOUS_SPACING: ("연속 공백", "#fff7ed", "#c2410c", "#fed7aa"),
             IssueKind.NO_SUGGESTION: ("대치어 없음", "#f5f3ff", "#7c3aed", "#ddd6fe"),
+            IssueKind.REPEATED_TERM: ("문서 반복어", "#f0fdfa", "#0f766e", "#99f6e4"),
             IssueKind.STYLE_ADVISORY: ("문체 권고", "#f0f9ff", "#0369a1", "#bae6fd"),
             IssueKind.STRICT_SPACING: ("단순 띄어쓰기", "#f1f5f9", "#475569", "#cbd5e1"),
         }
@@ -1940,7 +2219,11 @@ class MainWindow(QMainWindow):
                 )
             self.review_table.setCellWidget(r_idx, 3, _make_pill_badge(b_txt, b_bg, b_fg, b_bd))
 
-            self.review_table.setItem(r_idx, 4, QTableWidgetItem(_format_space_display(item.original_word)))
+            orig_disp_text = item.display_original or item.original_word
+            orig_it = QTableWidgetItem(_format_space_display(orig_disp_text))
+            if item.is_stitched_boundary:
+                orig_it.setToolTip("일람표 페이지 잘림 경계를 연결해 검출한 오탈자입니다 (│ = 페이지 잘림 위치).")
+            self.review_table.setItem(r_idx, 4, orig_it)
 
             repl_disp = (
                 _format_space_display(item.selected_replacement)
@@ -2040,41 +2323,38 @@ class MainWindow(QMainWindow):
         self._populating_table = False
         self._update_selected_summary()
 
-    def _whitelist_selected_row(self) -> None:
+    def _ignore_selected_word_for_session(self) -> None:
+        """Uncheck all identical words in the current scan session WITHOUT saving to any user dictionary."""
         row = self.review_table.currentRow()
         if not (0 <= row < len(self._review_rows)):
-            QMessageBox.information(self, "안내", "화이트리스트에 추가할 항목의 행을 먼저 클릭해 주세요.")
+            QMessageBox.information(self, "안내", "이번 검토에서 무시할 항목의 행을 먼저 클릭해 주세요.")
             return
         _, target_issue = self._review_rows[row]
         word = target_issue.original_word.strip()
         if not word:
             return
 
-        if word not in self._settings.whitelist_words:
-            self._settings.whitelist_words.append(word)
-            save_app_settings(self._settings)
-            self._refresh_rules_summary()
-
         count = 0
         for sr in self._scans:
             for it in sr.spell_issues:
-                if it.original_word == word:
+                if it.original_word.strip() == word and it.action != IssueAction.WHITELIST_SKIPPED:
                     it.selected = False
-                    it.action = IssueAction.WHITELIST_SKIPPED
-                    it.whitelist_reason = f"사용자 화이트리스트 추가 ({word})"
                     count += 1
         self._refresh_review_table()
-        self.status_lbl.setText(f"'{word}'을(를) 화이트리스트에 저장하고 현재 목록 {count}건을 제외했습니다.")
+        self.status_lbl.setText(f"'{word}' 동일 항목 {count}건을 이번 검토에서 일괄 해제했습니다. (사전 변경 없음)")
 
     def _update_selected_summary(self) -> None:
         mode = MarkMode(self.mode_combo.currentData())
         track_cnt = 0
         memo_cnt = 0
+        rule_mark_cnt = 0
         typo_cnt = 0
         space_cnt = 0
         hidden_cnt = 0
         for sr in self._scans:
             hidden_cnt += sr.count_relaxed_hidden
+            if self._settings.apply_selected_rule_issues:
+                rule_mark_cnt += sr.count_selected_rules
             for item in sr.spell_issues:
                 if item.action == IssueAction.WHITELIST_SKIPPED:
                     continue
@@ -2089,15 +2369,16 @@ class MainWindow(QMainWindow):
                     track_cnt += 1
                 else:
                     memo_cnt += 1
-        total = track_cnt + memo_cnt
+        total = track_cnt + memo_cnt + rule_mark_cnt
         self.kpi_sel_val.setText(f"{total}건")
         self.kpi_typo_val.setText(f"{typo_cnt}건")
         self.kpi_space_val.setText(f"{space_cnt}건")
         self.kpi_hidden_val.setText(f"{hidden_cnt}건")
-        self.review_count_lbl.setText(f"수정표시 {track_cnt}건 · 형광펜+메모 {memo_cnt}건")
+        rule_part = f" · 기재요령 형광펜 {rule_mark_cnt}건" if rule_mark_cnt else ""
+        self.review_count_lbl.setText(f"수정표시 {track_cnt}건 · 형광펜+메모 {memo_cnt}건{rule_part}")
         self.tabs.setTabText(1, f"2. 수정 내용 검토 ({total})")
         self.btn_apply.setText(
-            f"2단계: 선택한 {total}건만 한글 수정표시로 결과 파일 생성 ({len(self._scans)}개 파일)"
+            f"2단계: 선택한 {total}건만 한글 수정표시·메모로 결과 파일 생성 ({len(self._scans)}개 파일)"
         )
 
     # ------------------------------------------------------------------

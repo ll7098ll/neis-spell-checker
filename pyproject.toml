@@ -1,9 +1,10 @@
 [project]
 name = "saenggibu-checker"
-version = "0.1.0"
-description = "100% 오프라인 학교생활기록부 HWPX 오탈자 자동 점검기 (한글 자체 맞춤법 검사기 + 네이티브 수정표시)"
+version = "0.2.0"
+description = "100% 오프라인 · 탈사용자사전 학교생활기록부 HWPX 오탈자·기재요령·임원기간 자동 점검기"
 requires-python = ">=3.12"
 dependencies = [
+    "kiwipiepy>=0.26.0",
     "lxml>=6.0.0",
     "openpyxl>=3.1.5",
     "pyside6>=6.8.0",

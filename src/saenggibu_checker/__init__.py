@@ -1,3 +1,3 @@
-"""100% offline Korean school record HWPX spellchecker using Hancom built-in spellcheck & Track Changes."""
+"""100% offline, dictionary-free Korean school record HWPX spell, grammar, officer-period & NEIS guideline checker."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

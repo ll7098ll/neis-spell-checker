@@ -1,4 +1,12 @@
-"""Deterministic whitelist & Korean josa (particle) matcher for student names, school terms, and permitted English/units."""
+"""Deterministic token matcher for student names, dynamic cell club names, permitted units, and optional custom terms.
+
+Zero user-dictionary requirement:
+- Automatically protects extracted student names (with Korean particles) WITHOUT ever swallowing
+  a genuine typo in a multi-word phrase (e.g. '김하윤 풀엇다' -> '김하윤 풀었다' is NEVER hidden!).
+- Guards 2-syllable given-name matching (`name[1:]`) against common Korean nouns so students
+  named e.g. '이진로' or '김태도' never suppress checks on '진로'/'태도'.
+- Dynamically protects club / sports-club names extracted from the student's own table row/header.
+"""
 
 from __future__ import annotations
 
@@ -51,6 +59,20 @@ KOREAN_PARTICLES: tuple[str, ...] = (
     "님",
 )
 
+# Common 2-syllable Korean nouns/words that must NOT be auto-whitelisted via 3-char student `name[1:]`
+_COMMON_2CHAR_NOUNS_GUARD: set[str] = {
+    "진로", "태도", "마음", "사랑", "성장", "지각", "수업", "활동", "영어", "수학",
+    "국어", "과학", "사회", "도덕", "음악", "미술", "체육", "독서", "발표", "토론",
+    "협동", "배려", "성실", "책임", "창의", "탐구", "실천", "노력", "계획", "목표",
+    "경험", "생각", "의견", "이해", "표현", "문제", "해결", "과정", "결과", "내용",
+    "자료", "정보", "문화", "역사", "자연", "환경", "안전", "건강", "생활", "학교",
+    "학급", "친구", "선생", "동생", "가족", "우리", "모두", "서로", "항상", "자주",
+    "매우", "기초", "기본", "능동", "적극", "긍정", "자신", "감정", "소통", "관계",
+    "질문", "대답", "정리", "요약", "분석", "비교", "관찰", "실험", "측정", "제작",
+    "작품", "연습", "경기", "규칙", "질서", "예절", "봉사", "나눔", "희망", "미래",
+    "보람", "하늘", "바다", "별빛", "가을", "겨울", "여름", "아침", "저녁", "하루",
+}
+
 # Common trailing punctuation / brackets around a flagged token
 STRIP_PUNCT_RE = re.compile(
     r"^[\s\"'‘’“”\(\)\[\]<>「」『』,.;:!?·•\-–—]+|[\s\"'‘’“”\(\)\[\]<>「」『』,.;:!?·•\-–—]+$"
@@ -59,6 +81,11 @@ STRIP_PUNCT_RE = re.compile(
 # Pure numeric/date/count tokens (does NOT blindly whitelist arbitrary English acronyms!)
 NUMERIC_TOKEN_RE = re.compile(
     r"^\d+(?:[.,:/\-~%℃년월일시분초학반번점회차명개권편호]+\d*)*$"
+)
+
+# Parenthesized NEIS date range (e.g. "(2025.03.01.-2025.08.18.)") — verified by officer_checker, NOT spell typo
+DATE_RANGE_TOKEN_RE = re.compile(
+    r"^[\(\[]?\d{2,4}\s*[.\-/]\s*\d{1,2}\s*[.\-/]\s*\d{1,2}\.?\s*[\-~–—]\s*\d{2,4}\s*[.\-/]\s*\d{1,2}\s*[.\-/]\s*\d{1,2}\.?[\)\]]?$"
 )
 
 # HWP saveblock sometimes emits Hangul Filler (U+3164) + compatibility jamo for rare syllables
@@ -172,7 +199,8 @@ def save_word_list_file(path: Path, words: list[str], header_comment: str = "") 
 
 
 class WhitelistMatcher:
-    """Matches flagged tokens against student names (with particles), user terms, and permitted English/units."""
+    """Matches flagged tokens against student names (with particles), dynamic club names, permitted units/English,
+    and optional custom terms without ever swallowing real typos inside multi-word phrases."""
 
     def __init__(
         self,
@@ -208,7 +236,7 @@ class WhitelistMatcher:
             eng, suffix = m_eng.group(1), m_eng.group(2)
             if not suffix or suffix in KOREAN_PARTICLES:
                 if eng.lower() in self.allowed_english_lower:
-                    return True, f"허용 영문 사전 제외 ({eng})"
+                    return True, f"허용 영문 제외 ({eng})"
                 if len(eng) >= 2 and (eng in self.allowed_units_exact or eng.lower() in self.allowed_units_lower):
                     return True, f"허용 단위 제외 ({eng})"
 
@@ -222,19 +250,36 @@ class WhitelistMatcher:
 
         return False, ""
 
-    def match(self, raw_token: str) -> tuple[bool, str]:
-        """Return (is_whitelisted, reason)."""
-        cleaned = strip_token_punctuation(raw_token)
+    def _match_single_word(
+        self,
+        cleaned: str,
+        *,
+        has_suggestion: bool = False,
+        dynamic_club_names: set[str] | None = None,
+    ) -> tuple[bool, str]:
+        """Match a single word/token cleanly."""
         if not cleaned:
             return False, ""
 
-        if self.ignore_numbers and NUMERIC_TOKEN_RE.match(cleaned):
+        if self.ignore_numbers and (NUMERIC_TOKEN_RE.match(cleaned) or DATE_RANGE_TOKEN_RE.match(cleaned)):
             return True, "숫자/날짜/단위 자동 제외"
 
-        # 0. Permitted English nouns / units (from user-configured dictionary)
+        # 0. Permitted English nouns / units
         ok_eng, eng_reason = self._is_allowed_english_or_unit(cleaned)
         if ok_eng:
             return True, eng_reason
+
+        # 0.5. Dynamic club / sports-club name extracted from this student's cell/row
+        if dynamic_club_names:
+            for cn in dynamic_club_names:
+                if not cn:
+                    continue
+                if cleaned == cn:
+                    return True, f"동아리·스포츠클럽명 자동 제외 ({cn})"
+                if len(cn) >= 2 and cleaned.startswith(cn):
+                    suffix = cleaned[len(cn):]
+                    if suffix in KOREAN_PARTICLES or suffix in ("활동", "활동에", "활동에서", "활동을", "부원", "부원으로"):
+                        return True, f"동아리·스포츠클럽명+조사 자동 제외 ({cn})"
 
         # 1. Exact or particle-suffixed student name match
         if cleaned in self.student_names:
@@ -243,31 +288,108 @@ class WhitelistMatcher:
         for name in self.student_names:
             if len(name) >= 2 and cleaned.startswith(name):
                 suffix = cleaned[len(name):]
-                if suffix in KOREAN_PARTICLES or suffix in ("학생", "학생은", "학생이", "학생의", "학생을"):
+                if suffix in KOREAN_PARTICLES or suffix in ("학생", "학생은", "학생이", "학생의", "학생을", "학생과"):
                     return True, f"학생 성명+조사 자동 제외 ({name})"
-            if len(name) == 3 and cleaned.startswith(name[1:]):
-                suffix = cleaned[2:]
-                if suffix == "" or suffix in KOREAN_PARTICLES:
-                    return True, f"학생 이름(성 생략) 자동 제외 ({name})"
+            # Conservative 2-char given-name guard: NEVER suppress common 2-char Korean nouns!
+            if len(name) == 3:
+                given = name[1:]
+                if given not in _COMMON_2CHAR_NOUNS_GUARD and cleaned.startswith(given):
+                    suffix = cleaned[2:]
+                    if suffix == "" or suffix in KOREAN_PARTICLES:
+                        # If Hancom proposed an actual different word and there's no vocative/josa, be extra careful
+                        if not has_suggestion or suffix in ("이", "이는", "이가", "이를", "이의", "이와", "이야", "아", "야", "은", "는", "가", "를", "의"):
+                            return True, f"학생 이름(성 생략) 자동 제외 ({name})"
 
-        # 2. Exact or particle-suffixed custom whitelist term
+        # 2. Optional user custom whitelist term
         if cleaned in self.custom_words:
-            return True, f"사용자 사전 제외 ({cleaned})"
+            return True, f"예외 단어 제외 ({cleaned})"
 
         for term in self.custom_words:
             if len(term) >= 2 and cleaned.startswith(term):
                 suffix = cleaned[len(term):]
                 if suffix in KOREAN_PARTICLES:
-                    return True, f"사용자 사전+조사 제외 ({term})"
-
-        # 3. Sub-word token check for multi-word phrases (e.g., "김하윤 학생")
-        parts = cleaned.split()
-        if len(parts) > 1:
-            for part in parts:
-                p_clean = strip_token_punctuation(part)
-                if p_clean in self.student_names:
-                    return True, f"학생 성명 포함 구절 제외 ({p_clean})"
-                if p_clean in self.custom_words:
-                    return True, f"사용자 사전 포함 구절 제외 ({p_clean})"
+                    return True, f"예외 단어+조사 제외 ({term})"
 
         return False, ""
+
+    def match(
+        self,
+        raw_token: str,
+        *,
+        suggestions: list[str] | None = None,
+        dynamic_club_names: list[str] | set[str] | None = None,
+    ) -> tuple[bool, str]:
+        """Return `(is_whitelisted, reason)`.
+
+        Multi-word phrases (e.g. `'김하윤 풀엇다'` -> `'김하윤 풀었다'`) are NEVER hidden wholesale
+        just because one token is a student name or exception term: we verify that ONLY the protected
+        token itself is what changed (or that all tokens in a no-suggestion phrase are protected/benign)!
+        """
+        raw_norm = normalize_hwp_token(raw_token)
+        if not raw_norm:
+            return False, ""
+
+        # Check raw date range before punctuation strip removes outer parens
+        if self.ignore_numbers and DATE_RANGE_TOKEN_RE.match(raw_norm):
+            return True, "날짜·기간 표기 자동 제외"
+
+        cleaned = strip_token_punctuation(raw_norm)
+        if not cleaned:
+            return False, ""
+
+        club_set = {strip_token_punctuation(c) for c in (dynamic_club_names or []) if strip_token_punctuation(c)}
+        first_sugg = normalize_hwp_token(suggestions[0]) if suggestions else ""
+        has_sugg = bool(first_sugg)
+
+        parts = cleaned.split()
+        if len(parts) == 1:
+            return self._match_single_word(cleaned, has_suggestion=has_sugg, dynamic_club_names=club_set)
+
+        # Multi-word phrase handling (BUG FIX: never swallow real typos sitting next to a protected token!)
+        # 1) Whole phrase exact match (e.g. "김하윤 학생" or multi-word club/custom phrase)
+        if cleaned in self.custom_words:
+            return True, f"예외 구절 제외 ({cleaned})"
+        if cleaned in club_set:
+            return True, f"동아리·스포츠클럽명 자동 제외 ({cleaned})"
+
+        # 2) If a replacement suggestion exists, compare changed word(s) between original and suggestion
+        if first_sugg:
+            sugg_parts = [strip_token_punctuation(p) for p in first_sugg.split() if strip_token_punctuation(p)]
+            orig_parts = [strip_token_punctuation(p) for p in parts if strip_token_punctuation(p)]
+            # If word counts match, check ONLY the tokens that actually mutated!
+            if len(orig_parts) == len(sugg_parts):
+                changed_orig = [o for o, s in zip(orig_parts, sugg_parts) if o != s]
+                if not changed_orig:
+                    return False, ""
+                reasons: list[str] = []
+                for co in changed_orig:
+                    ok, rsn = self._match_single_word(co, has_suggestion=True, dynamic_club_names=club_set)
+                    if not ok:
+                        # A non-protected token actually mutated (e.g. '풀엇다'->'풀었다') -> DO NOT HIDE!
+                        return False, ""
+                    reasons.append(rsn)
+                return True, reasons[0]
+
+            # Word count changed (spacing split/merge): only skip if ALL tokens in orig_parts are protected
+            # or it's specifically "<student_name> 학생" / "<student_name> <particle>"
+            if len(orig_parts) == 2 and orig_parts[1] in ("학생", "학생은", "학생이", "학생의", "학생을"):
+                ok0, rsn0 = self._match_single_word(orig_parts[0], has_suggestion=True, dynamic_club_names=club_set)
+                if ok0:
+                    return True, rsn0
+            # Never hide multi-word spacing/typo phrases containing non-protected words!
+            return False, ""
+
+        # 3) No suggestion offered: skip ONLY if every token is protected (or student_name + '학생')
+        if len(parts) == 2 and strip_token_punctuation(parts[1]) in ("학생", "학생은", "학생이", "학생의", "학생을"):
+            ok0, rsn0 = self._match_single_word(strip_token_punctuation(parts[0]), has_suggestion=False, dynamic_club_names=club_set)
+            if ok0:
+                return True, rsn0
+
+        all_reasons: list[str] = []
+        for p in parts:
+            pc = strip_token_punctuation(p)
+            ok, rsn = self._match_single_word(pc, has_suggestion=False, dynamic_club_names=club_set)
+            if not ok:
+                return False, ""
+            all_reasons.append(rsn)
+        return (True, all_reasons[0]) if all_reasons else (False, "")

@@ -26,20 +26,38 @@ import zipfile
 from pathlib import Path
 from lxml import etree
 
+from saenggibu_checker.hwp_compat import (
+    SpellDialogAdapter,
+    dismiss_popup_hwnd,
+    make_window_stealth,
+    post_alt_key,
+    post_close_window,
+    post_key,
+    scan_hancom_windows,
+    unhide_window,
+)
 from saenggibu_checker.hwpx_parser import strip_neis_system_lines
+from saenggibu_checker.hwpx_writer import apply_issues_to_hwpx_xml, plan_issue_apply_ops
+from saenggibu_checker.korean_checker import detect_local_korean_grammar_issues
 from saenggibu_checker.models import (
     CellRecord,
     CheckOptions,
+    EngineMode,
+    HancomCapabilities,
+    HancomStatus,
     IssueAction,
     IssueKind,
     MarkMode,
     ProgressCallback,
     SpellIssue,
+    StitchedParagraph,
 )
 from saenggibu_checker.security import (
+    COM_PROGID_CANDIDATES,
     DEFAULT_MODULE_NAME,
     ensure_security_module,
     get_running_hwp_pids,
+    parse_hancom_version_info,
     terminate_pids,
 )
 from saenggibu_checker.spacing_filter import (
@@ -48,8 +66,10 @@ from saenggibu_checker.spacing_filter import (
     deduplicate_stage1_issues,
     default_selected_for_kind,
     detect_extra_obvious_spacing_issues,
+    mark_document_repeated_terms,
     match_neis_system_exclusion,
 )
+from saenggibu_checker.table_stitcher import resolve_issue_on_stitched_paragraph
 from saenggibu_checker.whitelist import (
     WhitelistMatcher,
     normalize_hwp_preserve_spaces,
@@ -352,7 +372,7 @@ def verify_hwpx_integrity_fast(hwpx_path: Path) -> bool:
 
 
 class HancomSpellEngine:
-    """Reusable high-speed stealth-background Hancom COM + Win32/UIA controller."""
+    """Reusable high-speed stealth-background Hancom COM + Win32/UIA controller (2010~2024 compatible)."""
 
     def __init__(self, stealth: bool = True) -> None:
         self._hwp = None
@@ -362,6 +382,11 @@ class HancomSpellEngine:
         self._target_pid: int | None = None
         self._stealth = stealth
         self.hwp_version: str = ""
+        self._manual_tc_state: bool = False
+        self.capabilities = HancomCapabilities(
+            status=HancomStatus.COM_READY,
+            engine_mode=EngineMode.COM,
+        )
 
     def all_tracked_pids(self) -> set[int]:
         with self._pids_lock:
@@ -386,17 +411,69 @@ class HancomSpellEngine:
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         self.close()
 
+    def _dispatch_hancom_com(self):
+        """Try all Hancom ProgIDs (`HWPFrame.HwpObject`, `.2`, `.1`) via DispatchEx then Dispatch."""
+        import win32com.client as win32
+
+        last_exc: Exception | None = None
+        for prog_id in COM_PROGID_CANDIDATES:
+            try:
+                return win32.DispatchEx(prog_id), prog_id
+            except Exception as exc:
+                last_exc = exc
+        for prog_id in COM_PROGID_CANDIDATES:
+            try:
+                return win32.Dispatch(prog_id), prog_id
+            except Exception as exc:
+                last_exc = exc
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("한컴오피스 COM 객체를 생성할 수 없습니다.")
+
+    def _probe_capabilities(self, prog_id: str, spawned_fresh_pid: bool) -> None:
+        assert self._hwp is not None
+        major, prod_label = parse_hancom_version_info(self.hwp_version)
+
+        # Probe IsTrackChange safely (missing in Hancom 2014 / NEO / unpatched 2018 & 2020!)
+        has_is_tc = False
+        try:
+            _ = bool(self._hwp.IsTrackChange)
+            has_is_tc = True
+        except Exception:
+            has_is_tc = False
+
+        # Track Change action (MenuExTrackChange) exists from 2014+ (major >= 9)
+        supports_tc_action = has_is_tc or (major >= 9)
+        supports_hwpx = major == 0 or major >= 9
+        supports_multi = bool(spawned_fresh_pid) and (major == 0 or major >= 10)
+
+        self.capabilities = HancomCapabilities(
+            status=HancomStatus.COM_READY,
+            engine_mode=EngineMode.COM,
+            product_name=prod_label,
+            version_raw=self.hwp_version,
+            major_version=major,
+            prog_id=prog_id,
+            supports_is_track_change=has_is_tc,
+            supports_track_change_action=supports_tc_action,
+            supports_hwpx_io=supports_hwpx,
+            supports_multi_instance=supports_multi,
+            supports_field_memo=True,
+            supports_markpen=True,
+        )
+
     def start(self, stealth: bool = True) -> None:
         import pythoncom
-        import win32com.client as win32
 
         self._stealth = stealth
         pythoncom.CoInitialize()
         ensure_security_module()
 
+        spawned_fresh = False
+        used_prog_id = "HWPFrame.HwpObject"
         with _SPAWN_LOCK:
             pre_pids = get_running_hwp_pids()
-            self._hwp = win32.DispatchEx("HWPFrame.HwpObject")
+            self._hwp, used_prog_id = self._dispatch_hancom_com()
             for _ in range(25):
                 post_pids = get_running_hwp_pids()
                 diff = post_pids - pre_pids
@@ -404,6 +481,7 @@ class HancomSpellEngine:
                     with self._pids_lock:
                         self._spawned_pids = diff
                     self._target_pid = next(iter(diff), None)
+                    spawned_fresh = True
                     break
                 time.sleep(0.04)
 
@@ -417,10 +495,36 @@ class HancomSpellEngine:
         except Exception:
             self.hwp_version = "unknown"
 
+        self._probe_capabilities(used_prog_id, spawned_fresh)
+
         try:
             self._hwp.XHwpWindows.Item(0).Visible = not stealth
         except Exception:
             pass
+
+    def _open_with_security_guard(self, file_path: Path, fmt: str = "") -> bool:
+        """Open file via COM while watching for hidden security-approval popups in stealth mode."""
+        assert self._hwp is not None
+        stop_ev = threading.Event()
+
+        def _watch_sec() -> None:
+            while not stop_ev.wait(0.25):
+                ws = scan_hancom_windows(self._target_pid)
+                if ws.security_popup_hwnd:
+                    unhide_window(ws.security_popup_hwnd)
+
+        watcher = threading.Thread(target=_watch_sec, daemon=True) if self._stealth else None
+        if watcher is not None:
+            watcher.start()
+        try:
+            resolved = str(file_path.resolve())
+            ok = bool(self._hwp.Open(resolved, fmt, "forceopen:true"))
+            if not ok and fmt:
+                # Older Hancom builds occasionally reject explicit 'HWPX' arg -> retry auto-detect
+                ok = bool(self._hwp.Open(resolved, "", "forceopen:true"))
+            return ok
+        finally:
+            stop_ev.set()
 
     def close(self) -> None:
         import pythoncom
@@ -472,21 +576,41 @@ class HancomSpellEngine:
     def convert_hwp_to_hwpx(self, src_hwp: Path, dst_hwpx: Path) -> None:
         assert self._hwp is not None
         self._hwp.Clear(1)
-        ok = self._hwp.Open(str(src_hwp.resolve()), "", "forceopen:true")
+        ok = self._open_with_security_guard(src_hwp, "")
         if not ok:
             raise RuntimeError(f"한글에서 파일을 열 수 없습니다: {src_hwp}")
         dst_hwpx.parent.mkdir(parents=True, exist_ok=True)
         saved = self._hwp.SaveAs(str(dst_hwpx.resolve()), "HWPX", "")
         self._hwp.Clear(1)
         if not saved or not dst_hwpx.exists():
-            raise RuntimeError(f"HWPX 변환 저장 실패: {dst_hwpx}")
+            raise RuntimeError(
+                f"HWPX 변환 저장 실패 ({self.capabilities.product_name} {self.hwp_version}): {dst_hwpx}. "
+                "구버전 한글(2010 등)은 HWPX 저장을 지원하지 않을 수 있습니다."
+            )
 
     def _set_track_change(self, enable: bool) -> bool:
+        """Version-safe Track Changes toggle (never crashes on Hancom 2014 / NEO / unpatched 2018-2020!)."""
         assert self._hwp is not None
-        current = bool(self._hwp.IsTrackChange)
-        if current != enable:
-            self._hwp.HAction.Run("MenuExTrackChange")
-        return bool(self._hwp.IsTrackChange)
+        if self.capabilities.supports_is_track_change:
+            try:
+                current = bool(self._hwp.IsTrackChange)
+                if current != enable:
+                    self._hwp.HAction.Run("MenuExTrackChange")
+                self._manual_tc_state = bool(self._hwp.IsTrackChange)
+                return self._manual_tc_state
+            except Exception:
+                self.capabilities.supports_is_track_change = False
+
+        if self.capabilities.supports_track_change_action:
+            if self._manual_tc_state != enable:
+                try:
+                    self._hwp.HAction.Run("MenuExTrackChange")
+                    self._manual_tc_state = enable
+                except Exception:
+                    self.capabilities.supports_track_change_action = False
+                    return False
+            return self._manual_tc_state
+        return False
 
     def _insert_text(self, text: str) -> None:
         assert self._hwp is not None
@@ -798,9 +922,13 @@ class HancomSpellEngine:
         self._hwp.SetPos(sel_list, sel_para, sel_end)
 
         try:
-            if self._hwp.HAction.Run("InsertFieldMemo"):
+            memo_opened = bool(self._hwp.HAction.Run("InsertFieldMemo"))
+            if not memo_opened:
+                memo_opened = bool(self._hwp.HAction.Run("InsertMemo"))
+            if memo_opened:
                 self._insert_text(memo_text)
-                self._hwp.HAction.Run("CloseEx")
+                if not self._hwp.HAction.Run("CloseEx"):
+                    self._hwp.HAction.Run("Close")
                 issue.memo_attached = True
                 _, _, post_end = self._safe_get_pos()
                 return True, max(sel_end, post_end)
@@ -811,16 +939,7 @@ class HancomSpellEngine:
         return False, sel_end
 
     def _dismiss_popup_hwnd(self, pop_hwnd: int, pop_title: str) -> None:
-        import win32con
-
-        if self._stealth:
-            _make_window_stealth(pop_hwnd)
-        _post_alt_key(pop_hwnd, "N")
-        time.sleep(0.03)
-        _post_key(pop_hwnd, win32con.VK_ESCAPE)
-        time.sleep(0.03)
-        _post_close_window(pop_hwnd)
-        time.sleep(0.05)
+        dismiss_popup_hwnd(pop_hwnd, pop_title, stealth=self._stealth)
 
     def _wait_state_advance_fast(
         self,
@@ -842,11 +961,11 @@ class HancomSpellEngine:
                 return 0, ""
             checks += 1
             if checks >= 3 and checks % 3 == 0:
-                _, pop_hwnd, pop_title = _find_spell_and_popup_hwnds_fast(self._target_pid)
-                if pop_hwnd:
+                ws = scan_hancom_windows(self._target_pid)
+                if ws.popup_hwnd:
                     if self._stealth:
-                        _make_window_stealth(pop_hwnd)
-                    return pop_hwnd, pop_title
+                        make_window_stealth(ws.popup_hwnd)
+                    return ws.popup_hwnd, ws.popup_title
             time.sleep(0.008)
         return 0, ""
 
@@ -859,8 +978,9 @@ class HancomSpellEngine:
         cancel_event: threading.Event | None = None,
         chunk_offset: int = 0,
         chunk_dup_ranks: list[int] | None = None,
+        stitched_slice: list[StitchedParagraph] | None = None,
     ) -> tuple[list[SpellIssue], list[str], bool]:
-        """Scan an explicit slice of `(CellRecord, clean_line)` paragraphs in this engine instance."""
+        """Scan an explicit slice of `(CellRecord, clean_line)` paragraphs using version-agnostic UIA adapter."""
         import uiautomation as auto
         import win32con
         import win32gui
@@ -891,73 +1011,61 @@ class HancomSpellEngine:
         self._hwp.HAction.Run("SpellingCheck")
 
         dlg_hwnd = 0
+        main_hwnd = 0
         pop_hwnd = 0
         pop_title = ""
         wait_deadline = time.time() + options.step_timeout_sec
         while time.time() < wait_deadline:
-            dlg_hwnd, pop_hwnd, pop_title = _find_spell_and_popup_hwnds_fast(self._target_pid)
-            if dlg_hwnd or pop_hwnd:
+            ws = scan_hancom_windows(self._target_pid)
+            if ws.main_hwnd:
+                main_hwnd = ws.main_hwnd
+            if ws.spell_hwnd or ws.popup_hwnd:
+                dlg_hwnd = ws.spell_hwnd
+                pop_hwnd = ws.popup_hwnd
+                pop_title = ws.popup_title
                 break
             time.sleep(0.025)
-
-        if not dlg_hwnd and not pop_hwnd:
-            warnings.append("맞춤법 검사 대화상자를 찾지 못했습니다.")
-            self._hwp.Clear(1)
-            return issues, warnings, False
 
         if pop_hwnd and not dlg_hwnd:
             self._dismiss_popup_hwnd(pop_hwnd, pop_title)
             self._hwp.Clear(1)
             return issues, warnings, False
 
-        if self._stealth:
-            _make_window_stealth(dlg_hwnd)
+        if self._stealth and dlg_hwnd:
+            make_window_stealth(dlg_hwnd)
 
         auto.InitializeUIAutomationInCurrentThread()
         try:
-            spell_win = auto.ControlFromHandle(dlg_hwnd)
-            ctrl_cache = _cache_spell_dialog_controls(spell_win)
+            adapter = SpellDialogAdapter.attach(dlg_hwnd, main_hwnd)
+            if adapter is None:
+                warnings.append("맞춤법 검사 대화상자(또는 작업창)를 찾지 못했습니다.")
+                self._hwp.Clear(1)
+                return issues, warnings, False
 
-            start_btn = ctrl_cache.get("start_btn")
-            need_start = True
-            if start_btn is not None:
-                try:
-                    need_start = bool(start_btn.IsEnabled)
-                except Exception:
-                    need_start = True
-
-            if need_start:
+            if adapter.needs_start():
                 init_pos = self._safe_get_pos()
                 init_blk = self._safe_saveblock()
                 transitioned = False
                 for attempt in range(5):
                     if attempt < 3:
-                        _post_alt_key(dlg_hwnd, "D")
+                        adapter.trigger_start()
                     elif attempt == 3:
-                        _post_key(dlg_hwnd, win32con.VK_RETURN)
-                    elif start_btn is not None:
-                        try:
-                            start_btn.Click(simulateMove=False)
-                        except Exception:
-                            pass
+                        post_key(adapter.hwnd, win32con.VK_RETURN)
+                    else:
+                        post_alt_key(adapter.hwnd, adapter.start_mnemonic)
                     deadline_s = time.time() + 1.8
                     while time.time() < deadline_s:
-                        _, p_h, p_t = _find_spell_and_popup_hwnds_fast(self._target_pid)
-                        if p_h:
-                            pop_hwnd, pop_title = p_h, p_t
+                        ws = scan_hancom_windows(self._target_pid)
+                        if ws.popup_hwnd:
+                            pop_hwnd, pop_title = ws.popup_hwnd, ws.popup_title
                             transitioned = True
                             break
                         if self._safe_saveblock() != init_blk or self._safe_get_pos() != init_pos:
                             transitioned = True
                             break
-                        if start_btn is not None:
-                            try:
-                                if not start_btn.IsEnabled or not (start_btn.Name or "").startswith("시작"):
-                                    transitioned = True
-                                    break
-                            except Exception:
-                                transitioned = True
-                                break
+                        if not adapter.needs_start():
+                            transitioned = True
+                            break
                         time.sleep(0.02)
                     if transitioned:
                         break
@@ -975,14 +1083,15 @@ class HancomSpellEngine:
                     break
 
                 if not pop_hwnd:
-                    _, pop_hwnd, pop_title = _find_spell_and_popup_hwnds_fast(self._target_pid)
+                    ws = scan_hancom_windows(self._target_pid)
+                    pop_hwnd, pop_title = ws.popup_hwnd, ws.popup_title
                 if pop_hwnd:
                     self._dismiss_popup_hwnd(pop_hwnd, pop_title)
-                    _post_close_window(dlg_hwnd)
+                    adapter.trigger_close()
                     time.sleep(0.05)
                     break
 
-                if not win32gui.IsWindow(dlg_hwnd):
+                if not adapter.is_docked_pane and not win32gui.IsWindow(adapter.hwnd):
                     break
 
                 raw_saveblock = self._safe_saveblock()
@@ -993,21 +1102,17 @@ class HancomSpellEngine:
                 if cur_sig == last_signature:
                     same_sig_total += 1
                     if same_sig_total <= 3:
-                        _post_alt_key(dlg_hwnd, "D")
+                        adapter.trigger_skip()
                         pop_hwnd, pop_title = self._wait_state_advance_fast(cur_pos, raw_saveblock, 1.0)
                         continue
-                    if start_btn is not None:
-                        try:
-                            if (start_btn.Name or "").startswith("시작") and start_btn.IsEnabled:
-                                _post_close_window(dlg_hwnd)
-                                break
-                        except Exception:
-                            pass
+                    if adapter.is_start_ready_again():
+                        adapter.trigger_close()
+                        break
                     warnings.append(f"동일 위치 정체 Watchdog 탈출({norm_word!r} @ {cur_pos})")
                     break
 
                 if cur_sig in seen_signatures or (max_para_seen >= 0 and cur_pos[1] < max_para_seen - 2):
-                    _post_close_window(dlg_hwnd)
+                    adapter.trigger_close()
                     time.sleep(0.05)
                     break
 
@@ -1019,55 +1124,80 @@ class HancomSpellEngine:
 
                 para_id = cur_pos[1]
                 global_para_idx = chunk_offset + para_id if 0 <= para_id < len(staged_entries) else -1
+                st_para = (
+                    stitched_slice[para_id]
+                    if (stitched_slice is not None and 0 <= para_id < len(stitched_slice))
+                    else None
+                )
                 if 0 <= para_id < len(staged_entries):
                     matched_rec, para_text = staged_entries[para_id]
                     para_dup_rank = dup_ranks[para_id]
                 else:
                     matched_rec, para_text, para_dup_rank = None, "", 0
 
-                student_hint = matched_rec.location if matched_rec is not None else ""
-                context, help_text, suggestions, category, _ = _read_cached_fields(
-                    ctrl_cache, read_help=True, read_list=False
+                student_hint = (
+                    st_para.location_label
+                    if st_para is not None
+                    else (matched_rec.location if matched_rec is not None else "")
                 )
-                display_word = norm_word or (context.split()[0] if context else "")
+                context, help_text, suggestions, category, _, wrong_hint = adapter.read_fields(
+                    read_help=True, read_list=False
+                )
+                display_word = norm_word or wrong_hint or (context.split()[0] if context else "")
 
                 if suggestions and display_word == suggestions[0]:
-                    _post_alt_key(dlg_hwnd, "D")
+                    adapter.trigger_skip()
                     pop_hwnd, pop_title = self._wait_state_advance_fast(cur_pos, raw_saveblock, options.step_timeout_sec)
                     continue
 
-                is_neis_sys, neis_reason = match_neis_system_exclusion(display_word, context or para_text, matched_rec)
-                is_wl, wl_reason = (True, neis_reason) if is_neis_sys else whitelist.match(display_word)
-
                 char_s, char_e, anchor = _locate_in_para(para_text, display_word, cur_pos[2], para_id=para_id)
+
+                is_neis_sys, neis_reason = match_neis_system_exclusion(
+                    display_word,
+                    context or para_text,
+                    matched_rec,
+                    para_text=para_text,
+                    char_start=char_s,
+                    char_end=char_e,
+                )
+                is_wl, wl_reason = (
+                    (True, neis_reason)
+                    if is_neis_sys
+                    else whitelist.match(
+                        display_word,
+                        suggestions=suggestions,
+                        dynamic_club_names=(matched_rec.club_names if matched_rec is not None else None),
+                    )
+                )
 
                 if is_wl:
                     issue_idx += 1
-                    issues.append(
-                        SpellIssue(
-                            index=issue_idx,
-                            original_word=display_word,
-                            suggestions=suggestions,
-                            selected_replacement="",
-                            category="자동 제외",
-                            help_text="",
-                            context=context or para_text[:80],
-                            action=IssueAction.WHITELIST_SKIPPED,
-                            kind=IssueKind.TYPO,
-                            selected=False,
-                            raw_saveblock=raw_saveblock,
-                            context_anchor=anchor,
-                            staged_para_idx=global_para_idx,
-                            staged_para_text=para_text,
-                            staged_para_dup_rank=para_dup_rank,
-                            char_start=char_s,
-                            char_end=char_e,
-                            hwp_pos=(0, 0, 0),
-                            student_hint=student_hint,
-                            whitelist_reason=wl_reason,
-                            source_detector="한글 맞춤법",
-                        )
+                    raw_item = SpellIssue(
+                        index=issue_idx,
+                        original_word=display_word,
+                        suggestions=suggestions,
+                        selected_replacement="",
+                        category="자동 제외",
+                        help_text="",
+                        context=context or para_text[:80],
+                        action=IssueAction.WHITELIST_SKIPPED,
+                        kind=IssueKind.TYPO,
+                        selected=False,
+                        raw_saveblock=raw_saveblock,
+                        context_anchor=anchor,
+                        staged_para_idx=global_para_idx,
+                        staged_para_text=para_text,
+                        staged_para_dup_rank=para_dup_rank,
+                        char_start=char_s,
+                        char_end=char_e,
+                        hwp_pos=(0, 0, 0),
+                        student_hint=student_hint,
+                        whitelist_reason=wl_reason,
+                        source_detector="한글 맞춤법",
                     )
+                    resolved = resolve_issue_on_stitched_paragraph(raw_item, st_para) if st_para is not None else raw_item
+                    if resolved is not None:
+                        issues.append(resolved)
                 else:
                     kind = classify_spell_issue(
                         display_word,
@@ -1079,48 +1209,49 @@ class HancomSpellEngine:
                     )
                     default_checked = default_selected_for_kind(kind, options.spacing_policy)
                     if default_checked and kind == IssueKind.TYPO:
-                        _, _, full_suggs, _, _ = _read_cached_fields(ctrl_cache, read_help=False, read_list=True)
+                        _, _, full_suggs, _, _, _ = adapter.read_fields(read_help=False, read_list=True)
                         if full_suggs:
                             suggestions = full_suggs
                     issue_idx += 1
-                    issues.append(
-                        SpellIssue(
-                            index=issue_idx,
-                            original_word=display_word,
-                            suggestions=suggestions,
-                            selected_replacement=suggestions[0] if suggestions else "",
-                            category=category or kind.value,
-                            help_text=help_text,
-                            context=context or para_text[:80],
-                            action=IssueAction.PENDING,
-                            kind=kind,
-                            selected=default_checked,
-                            raw_saveblock=raw_saveblock,
-                            context_anchor=anchor,
-                            staged_para_idx=global_para_idx,
-                            staged_para_text=para_text,
-                            staged_para_dup_rank=para_dup_rank,
-                            char_start=char_s,
-                            char_end=char_e,
-                            hwp_pos=(0, 0, 0),
-                            student_hint=student_hint,
-                            whitelist_reason="",
-                            source_detector="한글 맞춤법",
-                        )
+                    raw_item = SpellIssue(
+                        index=issue_idx,
+                        original_word=display_word,
+                        suggestions=suggestions,
+                        selected_replacement=suggestions[0] if suggestions else "",
+                        category=category or kind.value,
+                        help_text=help_text,
+                        context=context or para_text[:80],
+                        action=IssueAction.PENDING,
+                        kind=kind,
+                        selected=default_checked,
+                        raw_saveblock=raw_saveblock,
+                        context_anchor=anchor,
+                        staged_para_idx=global_para_idx,
+                        staged_para_text=para_text,
+                        staged_para_dup_rank=para_dup_rank,
+                        char_start=char_s,
+                        char_end=char_e,
+                        hwp_pos=(0, 0, 0),
+                        student_hint=student_hint,
+                        whitelist_reason="",
+                        source_detector="한글 맞춤법",
                     )
+                    resolved = resolve_issue_on_stitched_paragraph(raw_item, st_para) if st_para is not None else raw_item
+                    if resolved is not None:
+                        issues.append(resolved)
 
                 if issue_idx % 4 == 1:
                     pct = 24 + int(65 * (para_id + 1) / max(1, len(staged_entries)))
-                    emit(min(89, pct), f"고속 백그라운드 분석 중 ({para_id + 1}/{len(staged_entries)} 문단 · {issue_idx}건)")
+                    emit(min(89, pct), f"고속 백그라운드 분석 중 ({para_id + 1}/{len(staged_entries)} 문단 · {len(issues)}건)")
 
-                _post_alt_key(dlg_hwnd, "D")
+                adapter.trigger_skip()
                 pop_hwnd, pop_title = self._wait_state_advance_fast(cur_pos, raw_saveblock, options.step_timeout_sec)
 
-            _, p_left, p_title = _find_spell_and_popup_hwnds_fast(self._target_pid)
-            if p_left:
-                self._dismiss_popup_hwnd(p_left, p_title)
-            if dlg_hwnd and win32gui.IsWindow(dlg_hwnd):
-                _post_close_window(dlg_hwnd)
+            ws_left = scan_hancom_windows(self._target_pid)
+            if ws_left.popup_hwnd:
+                self._dismiss_popup_hwnd(ws_left.popup_hwnd, ws_left.popup_title)
+            if not adapter.is_docked_pane and win32gui.IsWindow(adapter.hwnd):
+                adapter.trigger_close()
                 time.sleep(0.05)
         finally:
             try:
@@ -1139,25 +1270,31 @@ class HancomSpellEngine:
         cell_records: list[CellRecord],
         progress_cb: ProgressCallback | None = None,
         cancel_event: threading.Event | None = None,
+        stitched_paragraphs: list[StitchedParagraph] | None = None,
     ) -> tuple[list[SpellIssue], list[str], bool]:
-        """Stage 1 (Table-Free Staging Scan — auto-parallelizes across up to 4 workers for large documents!)."""
+        """Stage 1 (Table-Free Staging Scan — auto-parallelizes safely when Hancom version supports multi-instance)."""
         from concurrent.futures import ThreadPoolExecutor
 
         def emit(pct: int, msg: str) -> None:
             if progress_cb:
                 progress_cb(pct, msg)
 
-        staged_entries: list[tuple[CellRecord, str]] = []
-        for rec in cell_records:
-            if rec.is_system_cell:
-                continue
-            cleaned = strip_neis_system_lines(rec.text)
-            if not cleaned:
-                continue
-            for line in cleaned.splitlines():
-                ln = line.strip()
-                if ln:
-                    staged_entries.append((rec, ln))
+        if stitched_paragraphs is not None:
+            staged_entries: list[tuple[CellRecord, str]] = [
+                (sp.primary_record, sp.virtual_text) for sp in stitched_paragraphs
+            ]
+        else:
+            staged_entries = []
+            for rec in cell_records:
+                if rec.is_system_cell:
+                    continue
+                cleaned = strip_neis_system_lines(rec.text)
+                if not cleaned:
+                    continue
+                for line in cleaned.splitlines():
+                    ln = line.strip()
+                    if ln:
+                        staged_entries.append((rec, ln))
 
         if not staged_entries:
             emit(95, "검사할 서술형 본문 문장이 없습니다.")
@@ -1165,8 +1302,11 @@ class HancomSpellEngine:
 
         all_dup_ranks = compute_para_dup_ranks(staged_entries)
         total_chars = sum(len(ln) for _, ln in staged_entries)
-        max_w = min(4, max(2, (os.cpu_count() or 4) // 2))
-        worker_count = min(max_w, max(1, total_chars // 4000)) if len(staged_entries) >= 24 else 1
+        if self.capabilities.supports_multi_instance:
+            max_w = min(4, max(2, (os.cpu_count() or 4) // 2))
+            worker_count = min(max_w, max(1, total_chars // 4000)) if len(staged_entries) >= 24 else 1
+        else:
+            worker_count = 1
 
         if worker_count == 1:
             emit(20, f"서술형 본문 {len(staged_entries)}개 문단 고속 백그라운드 분석 중...")
@@ -1178,11 +1318,13 @@ class HancomSpellEngine:
                 cancel_event=cancel_event,
                 chunk_offset=0,
                 chunk_dup_ranks=all_dup_ranks,
+                stitched_slice=stitched_paragraphs,
             )
         else:
             emit(20, f"대용량 문서({len(staged_entries)}문단) → {worker_count}개 백그라운드 워커 병렬 고속 분석 시작...")
             chunks: list[list[tuple[CellRecord, str]]] = [[] for _ in range(worker_count)]
             chunk_ranks: list[list[int]] = [[] for _ in range(worker_count)]
+            chunk_stitched: list[list[StitchedParagraph]] = [[] for _ in range(worker_count)]
             chunk_sizes = [0] * worker_count
             target_per_chunk = total_chars / worker_count
             cur_w = 0
@@ -1191,6 +1333,8 @@ class HancomSpellEngine:
                     cur_w += 1
                 chunks[cur_w].append(entry)
                 chunk_ranks[cur_w].append(all_dup_ranks[idx_e])
+                if stitched_paragraphs is not None:
+                    chunk_stitched[cur_w].append(stitched_paragraphs[idx_e])
                 chunk_sizes[cur_w] += len(entry[1])
 
             chunk_offsets: list[int] = []
@@ -1202,7 +1346,13 @@ class HancomSpellEngine:
             progress_lock = threading.Lock()
             worker_pcts = [0] * worker_count
 
-            def _run_chunk(w_idx: int, chunk: list[tuple[CellRecord, str]], c_off: int, c_ranks: list[int]):
+            def _run_chunk(
+                w_idx: int,
+                chunk: list[tuple[CellRecord, str]],
+                c_off: int,
+                c_ranks: list[int],
+                c_st: list[StitchedParagraph] | None,
+            ):
                 def _w_cb(p: int, _m: str) -> None:
                     with progress_lock:
                         worker_pcts[w_idx] = p
@@ -1218,6 +1368,7 @@ class HancomSpellEngine:
                         cancel_event=cancel_event,
                         chunk_offset=c_off,
                         chunk_dup_ranks=c_ranks,
+                        stitched_slice=c_st,
                     )
                 with HancomSpellEngine(stealth=self._stealth) as sub_eng:
                     sub_pids = sub_eng.all_tracked_pids()
@@ -1231,6 +1382,7 @@ class HancomSpellEngine:
                             cancel_event=cancel_event,
                             chunk_offset=c_off,
                             chunk_dup_ranks=c_ranks,
+                            stitched_slice=c_st,
                         )
                     finally:
                         self._unregister_child_pids(sub_pids)
@@ -1238,10 +1390,23 @@ class HancomSpellEngine:
             results_by_w: list[tuple[list[SpellIssue], list[str], bool] | None] = [None] * worker_count
             with ThreadPoolExecutor(max_workers=worker_count - 1) as pool:
                 futs = {
-                    pool.submit(_run_chunk, wi, chunks[wi], chunk_offsets[wi], chunk_ranks[wi]): wi
+                    pool.submit(
+                        _run_chunk,
+                        wi,
+                        chunks[wi],
+                        chunk_offsets[wi],
+                        chunk_ranks[wi],
+                        chunk_stitched[wi] if stitched_paragraphs is not None else None,
+                    ): wi
                     for wi in range(1, worker_count)
                 }
-                results_by_w[0] = _run_chunk(0, chunks[0], chunk_offsets[0], chunk_ranks[0])
+                results_by_w[0] = _run_chunk(
+                    0,
+                    chunks[0],
+                    chunk_offsets[0],
+                    chunk_ranks[0],
+                    chunk_stitched[0] if stitched_paragraphs is not None else None,
+                )
                 for fut, wi in futs.items():
                     results_by_w[wi] = fut.result()
 
@@ -1257,16 +1422,29 @@ class HancomSpellEngine:
                 was_cancelled = was_cancelled or w_cancel
 
         if not was_cancelled:
-            emit(92, "본문 연속 공백 및 문장부호 공백 전수 검사 중...")
+            emit(91, "본문 연속 공백 · 조사 호응 · 로컬 문법 보완 전수 검사 중...")
             issues = deduplicate_stage1_issues(issues)
             extra_spacing = detect_extra_obvious_spacing_issues(
                 cell_records,
                 issues,
                 start_index=len(issues),
-                staged_entries=staged_entries,
+                staged_entries=staged_entries if stitched_paragraphs is None else None,
+                stitched_paragraphs=stitched_paragraphs,
             )
             issues.extend(extra_spacing)
+            if options.check_korean_grammar_local or options.check_punctuation_integrity:
+                local_grammar = detect_local_korean_grammar_issues(
+                    cell_records,
+                    issues,
+                    start_index=len(issues),
+                    stitched_paragraphs=stitched_paragraphs,
+                    whitelist=whitelist,
+                    enable_grammar_checks=options.check_korean_grammar_local,
+                    enable_punctuation_checks=options.check_punctuation_integrity,
+                )
+                issues.extend(local_grammar)
             issues = deduplicate_stage1_issues(issues)
+            mark_document_repeated_terms(issues, options.spacing_policy)
 
         return issues, warnings, was_cancelled
 
@@ -1277,11 +1455,20 @@ class HancomSpellEngine:
         options: CheckOptions,
         progress_cb: ProgressCallback | None = None,
     ) -> list[str]:
-        """Stage 2 (Pure Headless COM Apply — exact 1:1 paragraph binding, zero wrong-student edits!):
-        Applies ONLY teacher-checked items right-to-left within each resolved HWP paragraph.
-        """
+        """Stage 2 (Headless COM Apply with multi-version XML fallback & boundary-straddling support)."""
         assert self._hwp is not None
         warnings: list[str] = []
+
+        # On legacy Hancom without reliable TrackChange or HWPX SaveAs, use pure OWPML XML Writer cleanly!
+        if (options.mark_mode == MarkMode.HYBRID and not self.capabilities.supports_track_change_action) or (
+            not self.capabilities.supports_hwpx_io
+        ):
+            warnings.append(
+                f"{self.capabilities.product_name}({self.hwp_version}) 호환을 위해 "
+                "순수 OWPML XML 수정표시 라이터로 안전하게 반영했습니다."
+            )
+            warnings.extend(apply_issues_to_hwpx_xml(working_hwpx, issues, options, progress_cb=progress_cb))
+            return warnings
 
         def emit(pct: int, msg: str) -> None:
             if progress_cb:
@@ -1289,11 +1476,13 @@ class HancomSpellEngine:
 
         emit(15, "백그라운드에서 사본 HWPX를 여는 중...")
         self._hwp.Clear(1)
-        opened = self._hwp.Open(str(working_hwpx.resolve()), "HWPX", "forceopen:true")
+        opened = self._open_with_security_guard(working_hwpx, "HWPX")
         if not opened:
-            raise RuntimeError(f"한글에서 사본 파일을 열지 못했습니다: {working_hwpx}")
+            warnings.append("한글 COM 파일 열기에 실패하여 순수 OWPML XML 라이터로 안전하게 반영했습니다.")
+            warnings.extend(apply_issues_to_hwpx_xml(working_hwpx, issues, options, progress_cb=progress_cb))
+            return warnings
 
-        to_apply: list[SpellIssue] = []
+        selected_issues: list[SpellIssue] = []
         for item in issues:
             item.memo_attached = False
             if item.action == IssueAction.WHITELIST_SKIPPED:
@@ -1304,89 +1493,92 @@ class HancomSpellEngine:
                 else:
                     item.action = IssueAction.USER_SKIPPED
                 continue
-            to_apply.append(item)
+            selected_issues.append(item)
 
-        # Sort ascending by paragraph, DESCENDING by char_start within the same paragraph!
-        to_apply.sort(
-            key=lambda it: (
-                it.staged_para_idx if it.staged_para_idx >= 0 else 10**9,
-                -it.char_start if it.char_start >= 0 else 0,
-                it.index,
+        # Expand into concrete per-segment operations (handles stitched boundary-straddling items cleanly!)
+        planned_ops = []
+        for item in selected_issues:
+            planned_ops.extend(plan_issue_apply_ops(item, options.mark_mode))
+
+        # Group/sort ascending by target paragraph key, DESCENDING by char_start inside the same paragraph!
+        planned_ops.sort(
+            key=lambda op: (
+                op.section_name,
+                op.para_uid if op.para_uid >= 0 else 10**9,
+                op.issue.staged_para_idx if op.issue.staged_para_idx >= 0 else 10**9,
+                -op.char_start if op.char_start >= 0 else 0,
+                op.issue.index,
             )
         )
 
-        total = len(to_apply)
-        applied_stage1_spans: dict[int, list[tuple[int, int]]] = {}
+        total = len(planned_ops)
+        applied_stage1_spans: dict[tuple[str, int, str, int], list[tuple[int, int]]] = {}
         applied_hwp_spans: dict[tuple[int, int], list[tuple[int, int]]] = {}
-        para_hwp_map: dict[int, tuple[int, int] | None] = {}
-        # Track how many earlier identical paragraphs had their text mutated by TrackChanges
-        text_changed_paras: set[int] = set()
+        para_hwp_map: dict[tuple[str, int, str, int], tuple[int, int] | None] = {}
+        text_changed_paras: set[tuple[str, int, str, int]] = set()
         text_changed_dup_counts: dict[str, int] = {}
-        active_staged_para: int = -1
+        active_para_sig: tuple[str, int, str, int] | None = None
         memo_inserted_since_resolve = False
         last_para_hint: tuple[int, int, int] | None = None
+        issue_outcomes: dict[int, list[IssueAction]] = {}
+
+        def _op_para_sig(op) -> tuple[str, int, str, int]:
+            return (op.section_name, op.para_uid, op.orig_para_text, op.orig_dup_rank)
 
         # Pre-resolve every target paragraph's exact HWP (list_id, para_id) while the document is 100% unmodified!
-        for item in to_apply:
-            if item.staged_para_idx >= 0 and item.staged_para_text and item.staged_para_idx not in para_hwp_map:
-                para_hwp_map[item.staged_para_idx] = self._resolve_paragraph_hwp_coords(
-                    item.staged_para_text,
-                    item.staged_para_dup_rank,
+        for op in planned_ops:
+            sig = _op_para_sig(op)
+            if op.orig_para_text and sig not in para_hwp_map:
+                para_hwp_map[sig] = self._resolve_paragraph_hwp_coords(
+                    op.orig_para_text,
+                    op.orig_dup_rank,
                 )
 
-        for idx, item in enumerate(to_apply, start=1):
-            emit(20 + int(72 * idx / max(1, total)), f"선택 항목 반영 중 ({idx}/{total}): '{item.original_word}'")
+        for idx, op in enumerate(planned_ops, start=1):
+            item = op.issue
+            emit(20 + int(72 * idx / max(1, total)), f"선택 항목 반영 중 ({idx}/{total}): '{op.original_fragment}'")
 
-            # Empty string means no replacement; single space " " IS a valid replacement for "  "!
-            has_replacement = bool(item.selected_replacement)
-            use_track = options.mark_mode == MarkMode.HYBRID and has_replacement
-            use_memo = (
-                options.mark_mode == MarkMode.HIGHLIGHT_MEMO
-                or (options.mark_mode == MarkMode.HYBRID and not has_replacement)
-            )
+            use_track = op.use_track
+            use_memo = not use_track
+            sig = _op_para_sig(op)
 
-            if not use_track and not use_memo:
-                item.action = IssueAction.REPORT_ONLY
-                continue
-
-            if item.staged_para_idx >= 0 and item.char_start >= 0 and item.char_end > item.char_start:
-                prev_spans = applied_stage1_spans.get(item.staged_para_idx, [])
-                if any(_spans_overlap(item.char_start, item.char_end, ps, pe) for ps, pe in prev_spans):
+            if op.orig_para_text and op.char_start >= 0 and op.char_end > op.char_start:
+                prev_spans = applied_stage1_spans.get(sig, [])
+                if any(_spans_overlap(op.char_start, op.char_end, ps, pe) for ps, pe in prev_spans):
                     warnings.append(
-                        f"중복 범위 자동 건너뜀 (이미 수정된 구간과 겹침): '{item.original_word}'"
+                        f"중복 범위 자동 건너뜀 (이미 수정된 구간과 겹침): '{op.original_fragment}'"
                     )
-                    item.action = IssueAction.USER_SKIPPED
+                    issue_outcomes.setdefault(id(item), []).append(IssueAction.USER_SKIPPED)
                     continue
 
             sel: tuple[int, int, int, int] | None = None
 
-            # Primary path: Exact 1:1 paragraph resolution (with automatic recovery if InsertFieldMemo shifted list_id!)
-            if item.staged_para_idx >= 0 and item.staged_para_text:
-                if item.staged_para_idx != active_staged_para:
-                    resolved_para = para_hwp_map.get(item.staged_para_idx)
+            if op.orig_para_text:
+                if sig != active_para_sig:
+                    resolved_para = para_hwp_map.get(sig)
                     if memo_inserted_since_resolve or resolved_para is None:
-                        clean_p = normalize_hwp_token(item.staged_para_text)
+                        clean_p = normalize_hwp_token(op.orig_para_text)
                         still_valid = False
                         if resolved_para is not None:
                             cur_txt = self._read_current_para_text(resolved_para[0], resolved_para[1])
                             still_valid = (cur_txt == clean_p or strip_neis_system_lines(cur_txt) == clean_p)
                         if not still_valid:
-                            eff_rank = max(0, item.staged_para_dup_rank - text_changed_dup_counts.get(clean_p, 0))
-                            resolved_para = self._resolve_paragraph_hwp_coords(item.staged_para_text, eff_rank)
-                            para_hwp_map[item.staged_para_idx] = resolved_para
-                    active_staged_para = item.staged_para_idx
+                            eff_rank = max(0, op.orig_dup_rank - text_changed_dup_counts.get(clean_p, 0))
+                            resolved_para = self._resolve_paragraph_hwp_coords(op.orig_para_text, eff_rank)
+                            para_hwp_map[sig] = resolved_para
+                    active_para_sig = sig
                 else:
-                    resolved_para = para_hwp_map.get(item.staged_para_idx)
+                    resolved_para = para_hwp_map.get(sig)
 
                 if resolved_para is not None:
                     occ_in_para = 0
-                    if item.char_start > 0 and item.original_word:
+                    if op.char_start > 0 and op.original_fragment:
                         occ_in_para = len(
-                            re.findall(re.escape(item.original_word), item.staged_para_text[: item.char_start])
+                            re.findall(re.escape(op.original_fragment), op.orig_para_text[: op.char_start])
                         )
                     sel = self._find_and_select_in_exact_para(
                         target_para=resolved_para,
-                        word=item.original_word,
+                        word=op.original_fragment,
                         target_occ_in_para=occ_in_para,
                         applied_hwp_spans=applied_hwp_spans,
                     )
@@ -1394,7 +1586,7 @@ class HancomSpellEngine:
                 start_hint = last_para_hint
                 anchor_str = item.context_anchor or item.context
                 sel = self._find_and_select_unmodified(
-                    word=item.original_word,
+                    word=op.original_fragment,
                     anchor=anchor_str,
                     applied_hwp_spans=applied_hwp_spans,
                     start_pos_hint=start_hint,
@@ -1402,52 +1594,45 @@ class HancomSpellEngine:
 
             if sel is None:
                 label = "수정표시" if use_track else "형광펜/메모"
-                warnings.append(f"{label} 위치 매칭 실패 (리포트에 기록됨): '{item.original_word}'")
-                item.action = IssueAction.REPORT_ONLY
+                warnings.append(f"{label} 위치 매칭 실패 (리포트에 기록됨): '{op.original_fragment}'")
+                issue_outcomes.setdefault(id(item), []).append(IssueAction.REPORT_ONLY)
                 continue
 
             sel_list, sel_para, sel_start, sel_end = sel
             if use_track:
                 self._set_track_change(True)
-                self._insert_text(item.selected_replacement)
+                self._insert_text(op.replacement_fragment)
                 post_list, post_para, post_end = self._safe_get_pos()
                 eff_post = post_end if (post_list == sel_list and post_para == sel_para) else sel_end
                 _record_applied_span(applied_hwp_spans, (sel_list, sel_para), sel_start, sel_end, eff_post)
-                item.action = IssueAction.TRACK_CHANGED
-                if item.staged_para_idx >= 0 and item.staged_para_text and item.staged_para_idx not in text_changed_paras:
-                    text_changed_paras.add(item.staged_para_idx)
-                    cp = normalize_hwp_token(item.staged_para_text)
+                issue_outcomes.setdefault(id(item), []).append(IssueAction.TRACK_CHANGED)
+                if op.orig_para_text and sig not in text_changed_paras:
+                    text_changed_paras.add(sig)
+                    cp = normalize_hwp_token(op.orig_para_text)
                     text_changed_dup_counts[cp] = text_changed_dup_counts.get(cp, 0) + 1
             elif use_memo:
                 self._set_track_change(False)
-                if has_replacement:
-                    repl_label = "공백 1칸" if item.selected_replacement == " " else item.selected_replacement
-                    memo_body = (
-                        f"[오탈자 점검] '{item.original_word}' → '{repl_label}'\n"
-                        f"유형: {item.category or item.kind.value}"
-                    )
-                    if item.help_text:
-                        memo_body += f"\n도움말: {item.help_text[:180]}"
-                else:
-                    memo_body = (
-                        f"[오탈자 의심 · 대치어 없음]\n"
-                        f"원문: '{item.original_word}'\n"
-                        f"유형: {item.category or '맞춤법 오류'}\n"
-                        f"안내: 한글 맞춤법 검사기에서 대치어를 제시하지 못한 오류입니다. 직접 확인 후 수정하세요."
-                    )
-                _, eff_post = self._apply_highlight_and_memo_on_selection(item, memo_body, sel)
+                _, eff_post = self._apply_highlight_and_memo_on_selection(item, op.memo_text, sel)
                 _record_applied_span(applied_hwp_spans, (sel_list, sel_para), sel_start, sel_end, eff_post)
-                item.action = IssueAction.HIGHLIGHT_MEMO
+                issue_outcomes.setdefault(id(item), []).append(IssueAction.HIGHLIGHT_MEMO)
                 if item.memo_attached:
                     memo_inserted_since_resolve = True
 
-            if item.staged_para_idx >= 0:
-                para_hwp_map[item.staged_para_idx] = (sel_list, sel_para)
-                if item.char_start >= 0 and item.char_end > item.char_start:
-                    applied_stage1_spans.setdefault(item.staged_para_idx, []).append(
-                        (item.char_start, item.char_end)
-                    )
+            para_hwp_map[sig] = (sel_list, sel_para)
+            if op.char_start >= 0 and op.char_end > op.char_start:
+                applied_stage1_spans.setdefault(sig, []).append((op.char_start, op.char_end))
             last_para_hint = (sel_list, sel_para, 0)
+
+        for item in selected_issues:
+            outs = issue_outcomes.get(id(item), [])
+            if IssueAction.TRACK_CHANGED in outs:
+                item.action = IssueAction.TRACK_CHANGED
+            elif IssueAction.HIGHLIGHT_MEMO in outs:
+                item.action = IssueAction.HIGHLIGHT_MEMO
+            elif IssueAction.USER_SKIPPED in outs:
+                item.action = IssueAction.USER_SKIPPED
+            elif item.action == IssueAction.PENDING:
+                item.action = IssueAction.REPORT_ONLY
 
         self._set_track_change(False)
         emit(94, "수정표시가 반영된 HWPX 사본 저장 중...")

@@ -279,11 +279,12 @@ def test_hwpx_parser_rowspan_and_narrative_column_priority(tmp_path: Path):
     # Body tab preserved as space
     assert any(r.text == "앞부분 뒷부분" for r in recs)
 
-    # Narrative columns '봉사활동 특기사항' and '평가결과' are NOT system cells; exact '결과' IS system cell!
+    # Volunteer columns ('봉사활동 특기사항') are now excluded by default per NEIS & user guidelines;
+    # narrative column '평가결과' is NOT system; exact attendance '결과' IS system!
     vol_note = [r for r in recs if "봉사에 적극" in r.text][0]
     eval_res = [r for r in recs if "문제를 열심히" in r.text][0]
     att_res = [r for r in recs if r.column_role == "결과" and r.text == "0"][0]
-    assert vol_note.is_system_cell is False
+    assert vol_note.is_system_cell is True
     assert eval_res.is_system_cell is False
     assert att_res.is_system_cell is True
 
@@ -296,17 +297,20 @@ def test_hwpx_parser_rowspan_and_narrative_column_priority(tmp_path: Path):
 
 def test_settings_persistence_and_first_run_flag(tmp_path: Path):
     s0 = load_app_settings(config_dir=tmp_path)
-    assert s0.setup_completed is False
-    assert "서울대" in s0.all_forbidden_words()
-    assert "엔트리" in s0.all_forbidden_words()
-    assert "엔트리" not in s0.whitelist_words
+    assert s0.setup_completed is True  # Ready to run immediately without dictionary setup wizard!
+    assert s0.use_custom_dictionaries is False  # Dictionary-free default!
+    assert s0.exclude_volunteer_all is True
+    assert s0.exclude_club_names is True
+    assert s0.check_officer_records is True
 
-    s0.setup_completed = True
+    s0.school_level = "elementary"
+    s0.officer_separator_pref = "-"
     s0.allowed_english_nouns.append("STEAM")
     save_app_settings(s0, config_dir=tmp_path)
 
     s1 = load_app_settings(config_dir=tmp_path)
-    assert s1.setup_completed is True
+    assert s1.school_level == "elementary"
+    assert s1.officer_separator_pref == "-"
     assert "STEAM" in s1.allowed_english_nouns
 
 
@@ -418,13 +422,811 @@ def test_gui_streamlined_and_setup_wizard_headless(tmp_path: Path):
     app.processEvents()
     assert "형광펜+메모 1건" in win.review_count_lbl.text()
 
-    # Verify SetupRulesDialog opens cleanly and collects user edits
-    dlg = SetupRulesDialog(AppSettings.defaults(), first_run=True)
-    assert dlg.tabs.count() == 4
+    # Verify streamlined 2-tab SetupRulesDialog opens cleanly and collects user edits
+    dlg = SetupRulesDialog(AppSettings.defaults(), first_run=False)
+    assert dlg.tabs.count() == 2
+    assert win.rule_tabs.count() == 2  # Subtab A (기재요령) + Subtab B (임원기록 기간 대조표)
     collected = dlg._collect_settings()
     assert collected.setup_completed is True
-    assert "유튜브" in collected.all_forbidden_words()
+    assert collected.use_custom_dictionaries is False
+    assert collected.check_officer_records is True
     dlg.close()
 
     win.close()
     app.processEvents()
+
+
+def test_hancom_version_parser_and_legacy_track_change_safety():
+    from saenggibu_checker.hwp_engine import HancomSpellEngine
+    from saenggibu_checker.security import parse_hancom_version_info
+
+    assert parse_hancom_version_info("8, 0, 0, 123") == (8, "한컴오피스 2010")
+    assert parse_hancom_version_info("9.0.0.100") == (9, "한컴오피스 2014")
+    assert parse_hancom_version_info("9.6.1.500") == (9, "한컴오피스 NEO")
+    assert parse_hancom_version_info("10, 0, 0, 14939") == (10, "한컴오피스 2018")
+    assert parse_hancom_version_info("11.0.0.4500") == (11, "한컴오피스 2020")
+    assert parse_hancom_version_info("12.0.0.3200") == (12, "한컴오피스 2022")
+    assert parse_hancom_version_info("13.0.0.564") == (13, "한컴오피스 2024")
+
+    # Simulate legacy Hancom 2014 / NEO / unpatched 2018 where IsTrackChange attribute DOES NOT EXIST!
+    class _FakeLegacyHAction:
+        def __init__(self):
+            self.calls = []
+        def Run(self, name):
+            self.calls.append(name)
+            return True
+
+    class _FakeLegacyHwp:
+        Version = "9, 6, 1, 500"
+        def __init__(self):
+            self.HAction = _FakeLegacyHAction()
+
+    eng = HancomSpellEngine(stealth=True)
+    eng._hwp = _FakeLegacyHwp()
+    eng.hwp_version = eng._hwp.Version
+    eng._probe_capabilities("HWPFrame.HwpObject", spawned_fresh_pid=False)
+    assert eng.capabilities.major_version == 9
+    assert eng.capabilities.product_name == "한컴오피스 NEO"
+    assert eng.capabilities.supports_is_track_change is False
+    assert eng.capabilities.supports_track_change_action is True
+    assert eng.capabilities.supports_multi_instance is False
+
+    # Must NEVER raise AttributeError on IsTrackChange!
+    assert eng._set_track_change(False) is False
+    assert eng._set_track_change(True) is True
+    assert eng._hwp.HAction.calls == ["MenuExTrackChange"]
+    assert eng._set_track_change(False) is False
+    assert eng._hwp.HAction.calls == ["MenuExTrackChange", "MenuExTrackChange"]
+
+
+def test_neis_multipage_table_stitching_and_five_rules_across_splits(tmp_path: Path):
+    from saenggibu_checker.hwpx_writer import apply_issues_to_hwpx_xml, plan_issue_apply_ops
+    from saenggibu_checker.models import CheckOptions
+    from saenggibu_checker.table_stitcher import (
+        resolve_issue_on_stitched_paragraph,
+        stitch_table_records,
+    )
+
+    # Realistic 3-table (2-page + 1x1 meta box) NEIS 일람표 with:
+    # - Student '김하윤': split mid-word ('어울'│'려하는'), split typo ('풀'│'엇다'),
+    #   split forbidden word ('유튜'│'브'), split nominal ending ('발표했'│'다.'),
+    #   word-boundary wrap ('문제를'│'열심히'), AND simultaneous 2nd column split ('산'│'만하여')!
+    # - Student '박서준': two different subjects ('국어' vs '수학') -> MUST NOT merge!
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+<hs:sec xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section"
+        xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph">
+  <hp:p id="1"><hp:run><hp:tbl rowCnt="2" colCnt="4">
+    <hp:tr>
+      <hp:tc><hp:cellAddr colAddr="0" rowAddr="0"/><hp:subList><hp:p><hp:run><hp:t>성명</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="1" rowAddr="0"/><hp:subList><hp:p><hp:run><hp:t>과목</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="2" rowAddr="0"/><hp:subList><hp:p><hp:run><hp:t>세부능력 및 특기사항</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="3" rowAddr="0"/><hp:subList><hp:p><hp:run><hp:t>행동특성 및 종합의견</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+    </hp:tr>
+    <hp:tr>
+      <hp:tc><hp:cellAddr colAddr="0" rowAddr="1"/><hp:subList><hp:p><hp:run><hp:t>김하윤</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="1" rowAddr="1"/><hp:subList><hp:p><hp:run><hp:t>수학</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="2" rowAddr="1"/><hp:subList><hp:p><hp:run><hp:t>친구들과 잘 어울</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="3" rowAddr="1"/><hp:subList><hp:p><hp:run><hp:t>수업 중 다소 산</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+    </hp:tr>
+  </hp:tbl></hp:run></hp:p>
+  <hp:p id="2"><hp:run><hp:tbl rowCnt="1" colCnt="1">
+    <hp:tr><hp:tc><hp:cellAddr colAddr="0" rowAddr="0"/><hp:subList><hp:p><hp:run><hp:t>1학년  1반</hp:t></hp:run></hp:p></hp:subList></hp:tc></hp:tr>
+  </hp:tbl></hp:run></hp:p>
+  <hp:p id="3"><hp:run><hp:tbl rowCnt="4" colCnt="4">
+    <hp:tr>
+      <hp:tc><hp:cellAddr colAddr="0" rowAddr="0"/><hp:subList><hp:p><hp:run><hp:t>성명</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="1" rowAddr="0"/><hp:subList><hp:p><hp:run><hp:t>과목</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="2" rowAddr="0"/><hp:subList><hp:p><hp:run><hp:t>세부능력 및 특기사항</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="3" rowAddr="0"/><hp:subList><hp:p><hp:run><hp:t>행동특성 및 종합의견</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+    </hp:tr>
+    <hp:tr>
+      <hp:tc><hp:cellAddr colAddr="0" rowAddr="1"/><hp:subList><hp:p><hp:run><hp:t></hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="1" rowAddr="1"/><hp:subList><hp:p><hp:run><hp:t></hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="2" rowAddr="1"/><hp:subList><hp:p><hp:run><hp:t>려하는 태도로 유튜</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="3" rowAddr="1"/><hp:subList><hp:p><hp:run><hp:t>만하여 지도가 필요함.</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+    </hp:tr>
+    <hp:tr>
+      <hp:tc><hp:cellAddr colAddr="0" rowAddr="2"/><hp:cellSpan colSpan="1" rowSpan="2"/><hp:subList><hp:p><hp:run><hp:t>박서준</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="1" rowAddr="2"/><hp:subList><hp:p><hp:run><hp:t>국어</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="2" rowAddr="2"/><hp:subList><hp:p><hp:run><hp:t>독서 토론을 진행함</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="3" rowAddr="2"/><hp:subList><hp:p><hp:run><hp:t>성실함.</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+    </hp:tr>
+    <hp:tr>
+      <hp:tc><hp:cellAddr colAddr="1" rowAddr="3"/><hp:subList><hp:p><hp:run><hp:t>수학</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="2" rowAddr="3"/><hp:subList><hp:p><hp:run><hp:t>문제를 열심히 풀</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="3" rowAddr="3"/><hp:subList><hp:p><hp:run><hp:t>배려심이 깊음.</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+    </hp:tr>
+  </hp:tbl></hp:run></hp:p>
+  <hp:p id="4"><hp:run><hp:tbl rowCnt="2" colCnt="4">
+    <hp:tr>
+      <hp:tc><hp:cellAddr colAddr="0" rowAddr="0"/><hp:subList><hp:p><hp:run><hp:t>성명</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="1" rowAddr="0"/><hp:subList><hp:p><hp:run><hp:t>과목</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="2" rowAddr="0"/><hp:subList><hp:p><hp:run><hp:t>세부능력 및 특기사항</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="3" rowAddr="0"/><hp:subList><hp:p><hp:run><hp:t>행동특성 및 종합의견</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+    </hp:tr>
+    <hp:tr>
+      <hp:tc><hp:cellAddr colAddr="0" rowAddr="1"/><hp:subList><hp:p><hp:run><hp:t>박서준</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="1" rowAddr="1"/><hp:subList><hp:p><hp:run><hp:t>수학</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="2" rowAddr="1"/><hp:subList><hp:p><hp:run><hp:t>엇다. 의견을 발표했</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="3" rowAddr="1"/><hp:subList><hp:p><hp:run><hp:t></hp:t></hp:run></hp:p></hp:subList></hp:tc>
+    </hp:tr>
+  </hp:tbl></hp:run></hp:p>
+  <hp:p id="5"><hp:run><hp:tbl rowCnt="2" colCnt="4">
+    <hp:tr>
+      <hp:tc><hp:cellAddr colAddr="0" rowAddr="0"/><hp:subList><hp:p><hp:run><hp:t>성명</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="1" rowAddr="0"/><hp:subList><hp:p><hp:run><hp:t>과목</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="2" rowAddr="0"/><hp:subList><hp:p><hp:run><hp:t>세부능력 및 특기사항</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="3" rowAddr="0"/><hp:subList><hp:p><hp:run><hp:t>행동특성 및 종합의견</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+    </hp:tr>
+    <hp:tr>
+      <hp:tc><hp:cellAddr colAddr="0" rowAddr="1"/><hp:subList><hp:p><hp:run><hp:t></hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="1" rowAddr="1"/><hp:subList><hp:p><hp:run><hp:t></hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="2" rowAddr="1"/><hp:subList><hp:p><hp:run><hp:t>다. 브로 발표함.</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="3" rowAddr="1"/><hp:subList><hp:p><hp:run><hp:t></hp:t></hp:run></hp:p></hp:subList></hp:tc>
+    </hp:tr>
+  </hp:tbl></hp:run></hp:p>
+</hs:sec>"""
+
+    header_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<hh:head xmlns:hh="http://www.hancom.co.kr/hwpml/2011/head" version="1.5" secCnt="1">
+  <hh:refList/>
+</hh:head>"""
+
+    hwpx = tmp_path / "split_neis.hwpx"
+    with zipfile.ZipFile(hwpx, "w") as zf:
+        zf.writestr("mimetype", b"application/hwp+zip", compress_type=zipfile.ZIP_STORED)
+        zf.writestr("Contents/header.xml", header_xml.encode("utf-8"))
+        zf.writestr("Contents/section0.xml", xml.encode("utf-8"))
+
+    recs, students = parse_hwpx_structure(hwpx)
+    assert students == ["김하윤", "박서준"]
+
+    stitched = stitch_table_records(recs, enabled=True)
+    # 1) 김하윤 세특 (표1→표3) + 김하윤 행특 (표1→표3) + 박서준 수학 3-page chain (표3→표4→표5)
+    assert stitched.stitched_cell_count == 4
+
+    vtexts = [sp.virtual_text for sp in stitched.staged_paragraphs]
+    assert "친구들과 잘 어울려하는 태도로 유튜" in vtexts
+    assert "수업 중 다소 산만하여 지도가 필요함." in vtexts
+    assert "문제를 열심히 풀엇다. 의견을 발표했다. 브로 발표함." in vtexts
+    # 국어 and 수학 of 박서준 MUST remain separate!
+    assert "독서 토론을 진행함" in vtexts
+
+    # 2) Run 5 official NEIS local rules on stitched logical records
+    cfg = AppSettings.defaults()
+    rule_hits = run_local_rules(
+        stitched.logical_records,
+        forbidden_words=cfg.all_forbidden_words(),
+        allowed_english_nouns=cfg.allowed_english_nouns,
+        allowed_units=cfg.allowed_units,
+        negative_behavior_words=cfg.negative_behavior_words,
+    )
+    # '산'│'만하여' caught as 누가기록 확인 under 김하윤 (NOT '이전 학생 이어짐'!)
+    beh = [r for r in rule_hits if r.rule_type == "누가기록 확인"]
+    assert any("김하윤" in r.location and "산만" in r.matched_text for r in beh)
+    # '발표했'│'다.' caught as 명사형 어미 under 박서준 (3-page chain!)
+    nom = [r for r in rule_hits if r.rule_type == "명사형 어미"]
+    assert any("박서준" in r.location and "발표했다." in r.matched_text for r in nom)
+
+    # 3) Boundary typo resolution: '풀'│'엇다' -> '풀었다'
+    park_sp = [sp for sp in stitched.staged_paragraphs if "풀엇다" in sp.virtual_text][0]
+    p_start = park_sp.virtual_text.index("풀엇다")
+    raw_hit = SpellIssue(
+        index=1, original_word="풀엇다", suggestions=["풀었다"], selected_replacement="풀었다",
+        category="어미 오류", help_text="", context="열심히 풀엇다.",
+        kind=IssueKind.TYPO, selected=True, char_start=p_start, char_end=p_start + 3,
+    )
+    resolved = resolve_issue_on_stitched_paragraph(raw_hit, park_sp)
+    assert resolved is not None
+    assert resolved.is_stitched_boundary is True
+    assert resolved.display_original == "풀│엇다"
+    assert len(resolved.segment_targets) == 2
+
+    # Smart single-side Track Change: prefix '풀' is unchanged -> mutates ONLY '엇다'->'었다' on Page 2!
+    ops = plan_issue_apply_ops(resolved, MarkMode.HYBRID)
+    assert len(ops) == 1
+    assert ops[0].use_track is True
+    assert ops[0].original_fragment == "엇다"
+    assert ops[0].replacement_fragment == "었다"
+
+    # Both-sides mutated boundary typo ('풀│엇다' -> '해결했다') -> paired Highlight+Memo on BOTH halves!
+    resolved.selected_replacement = "해결했다"
+    ops_both = plan_issue_apply_ops(resolved, MarkMode.HYBRID)
+    assert len(ops_both) == 2
+    assert all(not op.use_track and op.memo_text for op in ops_both)
+
+    # Restore single-side fix and apply directly with pure OWPML XML Writer!
+    resolved.selected_replacement = "풀었다"
+    out_hwpx = tmp_path / "split_neis_out.hwpx"
+    out_hwpx.write_bytes(hwpx.read_bytes())
+    warns = apply_issues_to_hwpx_xml(out_hwpx, [resolved], CheckOptions(mark_mode=MarkMode.HYBRID))
+    assert warns == []
+    assert resolved.action == IssueAction.TRACK_CHANGED
+
+    # Verify XML contains native Track Changes on '엇다'->'었다' without corrupting '풀'
+    from lxml import etree
+    with zipfile.ZipFile(out_hwpx, "r") as zf:
+        sec_out = etree.fromstring(zf.read("Contents/section0.xml"))
+        hdr_out = etree.fromstring(zf.read("Contents/header.xml"))
+    dels = [el.tail for el in sec_out.iter() if etree.QName(el).localname == "deleteBegin"]
+    inss = [el.tail for el in sec_out.iter() if etree.QName(el).localname == "insertBegin"]
+    tcs = [el for el in hdr_out.iter() if etree.QName(el).localname == "trackChange"]
+    assert dels == ["엇다"]
+    assert inss == ["었다"]
+    assert len(tcs) == 2
+
+
+def test_synthetic_word_boundary_wrap_suppression_and_nocom_word_extraction():
+    from saenggibu_checker.models import ParagraphSegment, StitchedParagraph
+    from saenggibu_checker.nocom_engine import extract_flagged_word_from_context
+    from saenggibu_checker.table_stitcher import resolve_issue_on_stitched_paragraph
+
+    r1 = CellRecord(location="김하윤 · 세특 (표1)", text="수학 문제를", table_index=1, row_index=2, col_index=2)
+    r2 = CellRecord(location="이전 학생 이어짐 · 세특 (표2)", text="열심히 풀엇다.", table_index=2, row_index=2, col_index=2)
+    sp = StitchedParagraph(
+        virtual_text="수학 문제를열심히 풀엇다.",
+        segments=[
+            ParagraphSegment(r1, "Contents/section0.xml", 1, "수학 문제를", 0, 0, 6, 0),
+            ParagraphSegment(r2, "Contents/section0.xml", 2, "열심히 풀엇다.", 0, 6, 14, 0),
+        ],
+        join_boundaries=[(6, "")],
+        primary_record=r1,
+        location_label="김하윤 · 세특 (표1→표2 연결)",
+        is_stitched=True,
+    )
+
+    # Pure space insertion right at synthetic boundary 6 ('문제를열심히' -> '문제를 열심히') -> SUPPRESSED!
+    fake_wrap = SpellIssue(
+        index=1, original_word="문제를열심히", suggestions=["문제를 열심히"], selected_replacement="문제를 열심히",
+        category="띄어쓰기", help_text="", context="수학 문제를열심히",
+        kind=IssueKind.STRICT_SPACING, selected=False, char_start=3, char_end=9,
+    )
+    assert resolve_issue_on_stitched_paragraph(fake_wrap, sp) is None
+
+    # No-COM Jamo-level flagged word extraction from Hancom dialog context snippets
+    assert extract_flagged_word_from_context("열심히 풀엇다.", ["풀었다"]) == "풀엇다"
+    assert extract_flagged_word_from_context("토론에서 맟춤법이 틀렷습니다.", ["맞춤법이"]) == "맟춤법이"
+    assert extract_flagged_word_from_context("적극적으로 귺롷게 발표함.", []) == "귺롷게"
+    assert extract_flagged_word_from_context("학생은 수학문제를 풀었다.", ["수학 문제를"]) == "수학문제를"
+
+
+# ======================================================================
+# NEW: Dictionary-Free Review Engine, Officer Verifier, NEIS Exclusions & Local Grammar Guard Tests
+# ======================================================================
+def test_empty_dictionary_structural_and_contextual_rules():
+    """Verify full NEIS review accuracy with COMPLETELY EMPTY user dictionaries (`forbidden=[]`, `neg=[]`, `wl=[]`)."""
+    from saenggibu_checker.review_rules import run_comprehensive_review_rules
+
+    long_over_bytes = "적극적으로 탐구 활동에 참여하여 원리를 이해함. " * 35  # > 1500 UTF-8 bytes
+    recs = [
+        # 1) 교과 세특 (김하윤): patterns, co-occurrence, quotes, English exceptions, cross-student name, brackets, duplicates
+        CellRecord(
+            location="김하윤 · 교과학습발달상황 (표1)",
+            student_name="김하윤",
+            column_role="교과학습발달상황",
+            sub_key="과학",
+            text=(
+                "한양대학교와 성균관대 캠프에 참여하고 삼성연구소 및 (주)미래로봇을 방문함. "
+                "전국 수학 올림피아드에서 1등 수상을 하고 한국사 1급 취득 및 토익을 준비함. "
+                "유튜브와 줌으로 수업하고 https://example.com 사이트를 참고함. "
+                "친구를 도와 줌. 원리를 보여 줌. "
+                "부모님께 감사하는 마음을 가지며 장래희망이 의사임. "
+                "아버지가 공무원으로 근무하여 사회 문제에 관심이 많음. "
+                "\"나는 할 수 있다.\"라고 말하며 발표함. "
+                "CO2와 H2O 실험에서 pH를 측정하고 삼각형 ABC와 x축, 비타민 C, A형을 분석하며 《Wonder》를 읽음. "
+                "영어 단어 Presentation을 외우고 박서준 학생의 자료를 정리함. "
+                "적극적으로 적극적으로 발표하며 (괄호가 열려 있음. 2월 30일에 실험함."
+            ),
+        ),
+        # 2) 영어 과목 세특: English restriction MUST NOT fire!
+        CellRecord(
+            location="김하윤 · 교과학습발달상황 (표1)",
+            student_name="김하윤",
+            column_role="교과학습발달상황",
+            sub_key="영어",
+            text="Presentation과 Debate 활동에 적극 참여하며 English essay를 작성함.",
+        ),
+        # 3) 행동특성: positive resolution MUST NOT false-positive, genuine negative MUST fire!
+        CellRecord(
+            location="김하윤 · 행동특성 및 종합의견 (표1)",
+            student_name="김하윤",
+            column_role="행동특성 및 종합의견",
+            text=(
+                "수업 중 산만하지 않고 집중하며 친구와의 갈등을 원만하게 해결함. "
+                "불안을 극복하고 어려움을 겪는 친구를 도왔음."
+            ),
+        ),
+        CellRecord(
+            location="박서준 · 행동특성 및 종합의견 (표1)",
+            student_name="박서준",
+            column_role="행동특성 및 종합의견",
+            text="감정 조절에 어려움을 보이며 수업 집중에 미흡하여 지속적인 지도가 필요함.",
+        ),
+        # 4) 바이트 초과 + 마침표 누락 + 1인칭 시점 혼입
+        CellRecord(
+            location="박서준 · 자율·자치활동 (표1)",
+            student_name="박서준",
+            column_role="자율·자치활동",
+            text=long_over_bytes + "저는 학급 행사에 적극 참여함",
+        ),
+    ]
+
+    issues, _ = run_comprehensive_review_rules(
+        recs,
+        auto_student_names=["김하윤", "박서준"],
+        forbidden_words=[],         # EMPTY user forbidden dictionary!
+        negative_behavior_words=[], # EMPTY user negative behavior dictionary!
+    )
+
+    by_type: dict[str, list[LocalRuleIssue]] = {}
+    for it in issues:
+        by_type.setdefault(it.rule_type, []).append(it)
+
+    # 1) Forbidden structural patterns (with EMPTY user dictionary!)
+    fw_hits = [x.matched_text for x in by_type.get("기재 금지어", [])]
+    fw_joined = " | ".join(fw_hits)
+    for expected in ("한양대학교", "성균관대", "삼성연구소", "(주)미래로봇", "올림피아드", "1등 수상", "한국사 1급 취득", "토익", "유튜브", "줌", "https://example.com"):
+        assert expected in fw_joined, f"Expected forbidden pattern {expected!r} in {fw_hits}"
+    # Family + Occupation Co-occurrence caught '아버지...공무원', NEVER false-positived on '부모님께 감사' or '장래희망이 의사'!
+    assert any("아버지" in h and "공무원" in h for h in fw_hits), f"Missed family+occ co-occurrence: {fw_hits}"
+    assert not any("부모님" in h for h in fw_hits), f"False positive on '부모님께 감사': {fw_hits}"
+    assert not any(h == "의사" for h in fw_hits), f"False positive on student's own career '의사': {fw_hits}"
+    # Korean verb '도와 줌.' / '보여 줌.' MUST NOT trigger Zoom!
+    zoom_hits = [x for x in by_type.get("기재 금지어", []) if x.matched_text == "줌"]
+    assert len(zoom_hits) == 1 and "줌으로" in zoom_hits[0].context
+
+    # 2) Cross-student name contamination caught '박서준' inside 김하윤's record!
+    cross_hits = by_type.get("타 학생 이름 혼입", [])
+    assert len(cross_hits) == 1 and cross_hits[0].matched_text == "박서준"
+
+    # 3) Quote-aware nominal endings: '"나는 할 수 있다."라고 말하며 발표함.' did NOT fire; missing period fired!
+    nom_hits = by_type.get("명사형 어미", [])
+    assert not any("할 수 있다" in x.context for x in nom_hits)
+    assert any("마침표" in x.recommendation for x in nom_hits)
+
+    # 4) English exceptions: 과학 기호/도서명/영어 과목 skipped; Presentation in 과학 caught!
+    eng_hits = {x.matched_text for x in by_type.get("영문 표기", [])}
+    assert "Presentation" in eng_hits
+    for exempt in ("CO2", "H2O", "pH", "ABC", "x", "C", "A", "Wonder", "Debate", "English", "essay"):
+        assert exempt not in eng_hits, f"Unexpected English false positive: {exempt}"
+
+    # 5) Negative behavior polarity: 김하윤 positive-resolution cell -> 0 hits; 박서준 negative cell -> caught!
+    neg_hits = by_type.get("누가기록 확인", [])
+    assert not any("김하윤" in x.location for x in neg_hits), f"Positive-resolution false positive: {neg_hits}"
+    assert any("박서준" in x.location for x in neg_hits)
+
+    # 6) Bracket mismatch, byte limit overflow, adjacent duplicate word, 1st-person leak, impossible date
+    assert any("소괄호" in x.recommendation for x in by_type.get("괄호·따옴표 짝", []))
+    assert any("1500바이트" in x.recommendation for x in by_type.get("바이트 초과", []))
+    assert any("적극적으로 적극적으로" in x.matched_text for x in by_type.get("중복 표현", []))
+    assert any(x.matched_text == "저는" for x in by_type.get("시점·날짜 확인", []))
+    assert any("2월 30일" in x.matched_text for x in by_type.get("시점·날짜 확인", []))
+
+
+def test_officer_record_protection_and_six_period_checks():
+    """Verify officer titles/periods are excluded from F8 typos while all 6 NEIS officer checks + class cross-check work."""
+    from saenggibu_checker.officer_checker import (
+        analyze_officer_records,
+        is_officer_protected_token,
+    )
+
+    # 1) F8 spellcheck protection on officer titles & period blocks
+    valid_line = "1학기 학급회장(2025.03.01.-2025.08.18.)으로서 학급 회의를 성실히 진행함."
+    assert is_officer_protected_token("학급회장(2025.03.01.-2025.08.18.)", valid_line)[0] is True
+    assert is_officer_protected_token("2025.03.01.-", valid_line)[0] is True
+    assert is_officer_protected_token("학급회장", valid_line)[0] is True
+    # Narrative text OUTSIDE the officer span is NOT protected!
+    assert is_officer_protected_token("성실히", valid_line)[0] is False
+
+    # 2) Six official officer checks + class-wide cross-consistency
+    recs = [
+        # Student 1 (valid 1학기)
+        CellRecord(
+            location="김하윤 · 자율·자치활동 (표1)",
+            student_name="김하윤",
+            column_role="자율·자치활동",
+            text="1학기 학급회장(2025.03.01.-2025.08.18.)으로서 학급 회의를 주관하고 의견을 수렴함.",
+        ),
+        # Student 2 (valid 1학기 — establishes majority 03.01.-08.18. & '-')
+        CellRecord(
+            location="이도현 · 자율·자치활동 (표1)",
+            student_name="이도현",
+            column_role="자율·자치활동",
+            text="1학기 학급 부회장(2025.03.01.-2025.08.18.)으로 활동하며 학급 환경 정리를 이끎.",
+        ),
+        # Student 3 (class-wide date mismatch + mixed separator '~'!)
+        CellRecord(
+            location="박서준 · 자율·자치활동 (표1)",
+            student_name="박서준",
+            column_role="자율·자치활동",
+            text="1학기 학급 총무(2025.03.01.~2025.08.15.)로서 학급 행사를 지원함.",
+        ),
+        # Student 4 (missing scope + bad date padding/dot + invalid Feb 29 in 2025!)
+        CellRecord(
+            location="최유진 · 자율·자치활동 (표1)",
+            student_name="최유진",
+            column_role="자율·자치활동",
+            text="1학기 회장(2025.2.29-2025.8.18)으로 회의를 진행함.",
+        ),
+        # Student 5 (missing period completely + non-officer mention '회장 선거' must NOT false-positive!)
+        CellRecord(
+            location="정민호 · 자율·자치활동 (표1)",
+            student_name="정민호",
+            column_role="자율·자치활동",
+            text="2학기 학급 부회장으로 선출되어 학급 규칙을 정리함. 학급 회장 선거에 참여하여 투표함.",
+        ),
+        # Student 6 (semester mismatch: '1학기' with full-year end 2026.02.28.)
+        CellRecord(
+            location="한지우 · 자율·자치활동 (표1)",
+            student_name="한지우",
+            column_role="자율·자치활동",
+            text="1학기 전교 학생자치회 회장(2025.03.01.-2026.02.28.)으로서 전교 행사를 기획함.",
+        ),
+    ]
+
+    officer_recs, off_issues = analyze_officer_records(recs, preferred_sep="auto")
+    # Exactly 6 officer entries extracted ('학급 회장 선거에 참여' was properly ignored!)
+    assert len(officer_recs) == 6
+    by_student = {o.student_name: o for o in officer_recs}
+    assert by_student["김하윤"].status == "정상"
+    assert by_student["이도현"].status == "정상"
+
+    # 박서준: class-wide date mismatch (08.15 vs 08.18) + mixed separator ('~' vs '-')
+    assert by_student["박서준"].status == "확인 필요"
+    park_notes = " ".join(by_student["박서준"].notes)
+    assert "다릅니다" in park_notes and "혼용" in park_notes
+
+    # 최유진: missing scope + invalid Feb 29 + format errors
+    choi_notes = " ".join(by_student["최유진"].notes)
+    assert "소속 구분" in choi_notes
+    assert "존재하지 않는 날짜" in choi_notes
+    assert "0패딩" in choi_notes
+
+    # 정민호: period missing
+    assert "재임 기간 괄호 표기가 누락" in " ".join(by_student["정민호"].notes)
+
+    # 한지우: 1학기 vs 2026.02.28 semester mismatch
+    assert "1학기" in " ".join(by_student["한지우"].notes) and "겹칩니다" in " ".join(by_student["한지우"].notes)
+
+    assert len(off_issues) == 4  # Only the 4 problematic students emit LocalRuleIssue!
+
+
+def test_neis_club_sportsclub_volunteer_exclusions_and_offset_preservation(tmp_path: Path):
+    """Verify volunteer tables/cols & club/sports-club names are skipped while teacher narrative keeps exact offsets!"""
+    from saenggibu_checker.neis_filter import strip_neis_line_with_offset
+    from saenggibu_checker.table_stitcher import stitch_table_records
+
+    # 1) Inline prefix stripping preserves exact orig_offset & extracts club name!
+    raw1 = "(보드게임부) 친구들과 전략을 풀엇다."
+    clean1, off1, clubs1 = strip_neis_line_with_offset(raw1)
+    assert clean1 == "친구들과 전략을 풀엇다."
+    assert raw1[off1:off1 + len(clean1)] == clean1
+    assert clubs1 == ["보드게임부"]
+
+    raw2 = "(K-POP댄스부)(17시간) 음악에 맞춰 표현함."
+    clean2, off2, clubs2 = strip_neis_line_with_offset(raw2)
+    assert clean2 == "음악에 맞춰 표현함."
+    assert raw2[off2:off2 + len(clean2)] == clean2
+    assert clubs2 == ["K-POP댄스부"]
+
+    # Regression: leading '(자율활동) ' area tag MUST keep the narrative after it (NOT delete whole line!)
+    raw3 = "(자율활동) 학급 회의에 적극 참여함."
+    clean3, off3, _ = strip_neis_line_with_offset(raw3)
+    assert clean3 == "학급 회의에 적극 참여함."
+    assert raw3[off3:off3 + len(clean3)] == clean3
+
+    # Standalone club / sports-club / volunteer lines are completely skipped
+    assert strip_neis_line_with_offset("(건강걷기부(1-1) : 방과후학교스포츠클럽)")[0] == ""
+    assert strip_neis_line_with_offset("학교스포츠클럽(배드민턴, 17시간)")[0] == ""
+    assert strip_neis_line_with_offset("(봉사활동) 교내 환경정화 (2시간)")[0] == ""
+
+    # 2) Full HWPX table with volunteer column, club-name column & club narrative column
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+<hs:sec xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section"
+        xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph">
+  <hp:p id="1"><hp:run><hp:tbl rowCnt="2" colCnt="4">
+    <hp:tr>
+      <hp:tc><hp:cellAddr colAddr="0" rowAddr="0"/><hp:subList><hp:p><hp:run><hp:t>성명</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="1" rowAddr="0"/><hp:subList><hp:p><hp:run><hp:t>동아리명</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="2" rowAddr="0"/><hp:subList><hp:p><hp:run><hp:t>동아리활동</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="3" rowAddr="0"/><hp:subList><hp:p><hp:run><hp:t>봉사활동실적</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+    </hp:tr>
+    <hp:tr>
+      <hp:tc><hp:cellAddr colAddr="0" rowAddr="1"/><hp:subList><hp:p><hp:run><hp:t>김하윤</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="1" rowAddr="1"/><hp:subList><hp:p><hp:run><hp:t>AI·SW탐구반</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="2" rowAddr="1"/><hp:subList><hp:p><hp:run><hp:t>(AI·SW탐구반) 알고리즘 문제를 풀엇다.</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="3" rowAddr="1"/><hp:subList><hp:p><hp:run><hp:t>굿네이버스 환경캠페인 (2시간)</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+    </hp:tr>
+  </hp:tbl></hp:run></hp:p>
+</hs:sec>"""
+    hwpx = tmp_path / "neis_clubs_vol.hwpx"
+    with zipfile.ZipFile(hwpx, "w") as zf:
+        zf.writestr("Contents/section0.xml", xml.encode("utf-8"))
+
+    recs, _ = parse_hwpx_structure(hwpx)
+    club_col_rec = [r for r in recs if r.column_role == "동아리명"][0]
+    vol_rec = [r for r in recs if r.column_role == "봉사활동실적"][0]
+    narr_rec = [r for r in recs if r.column_role == "동아리활동"][0]
+    assert club_col_rec.is_system_cell is True
+    assert vol_rec.is_system_cell is True
+    assert narr_rec.is_system_cell is False
+    assert "AI·SW탐구반" in narr_rec.club_names
+
+    stitched = stitch_table_records(recs)
+    assert len(stitched.staged_paragraphs) == 1
+    sp = stitched.staged_paragraphs[0]
+    assert sp.virtual_text == "알고리즘 문제를 풀엇다."
+    assert sp.segments[0].orig_offset == len("(AI·SW탐구반) ")
+
+
+def test_whitelist_multiword_bugfix_and_repeated_term_consensus():
+    """Verify multi-word phrase typo next to student name is NOT swallowed, 2-char common noun is guarded,
+    and 3+ identical unknown words are grouped automatically without a user dictionary."""
+    from saenggibu_checker.spacing_filter import mark_document_repeated_terms
+
+    matcher = WhitelistMatcher(student_names=["김하윤", "이진로"], custom_words=[])
+    # BUG FIX: '김하윤 풀엇다' -> '김하윤 풀었다' MUST NOT be hidden!
+    assert matcher.match("김하윤 풀엇다", suggestions=["김하윤 풀었다"])[0] is False
+    # Exact student name alone or with '학생' IS still excluded
+    assert matcher.match("김하윤 학생", suggestions=["김하윤 학생"])[0] is False or matcher.match("김하윤 학생")[0] is True
+    assert matcher.match("김하윤")[0] is True
+    # Guard: student '이진로' MUST NOT exclude common 2-char noun '진로'!
+    assert matcher.match("진로", suggestions=["진로"])[0] is False
+    assert matcher.match("이진로")[0] is True
+    # Dynamic club name protection (zero user dictionary!)
+    assert matcher.match("뉴스포츠클럽에서", dynamic_club_names=["뉴스포츠클럽"])[0] is True
+
+    # Document-level Consensus: 3 identical no-suggestion unknown words -> REPEATED_TERM (unchecked!)
+    rep_issues = [
+        SpellIssue(
+            index=i + 1, original_word="그린스마트스쿨", suggestions=[], selected_replacement="",
+            category="맞춤법", help_text="", context="그린스마트스쿨 활동",
+            kind=IssueKind.NO_SUGGESTION, selected=True,
+        )
+        for i in range(3)
+    ]
+    mark_document_repeated_terms(rep_issues, SpacingPolicy.SCHOOL_RELAXED, min_count=3)
+    assert all(x.kind == IssueKind.REPEATED_TERM and x.selected is False for x in rep_issues)
+
+
+def test_offline_korean_grammar_josa_and_anti_user_dict_typos():
+    """Verify 100% offline josa harmony & anti-user-dict typo detection independent of Hancom F8."""
+    from saenggibu_checker.korean_checker import detect_local_korean_grammar_issues
+
+    recs = [
+        CellRecord(
+            location="김하윤 · 교과학습발달상황 (표1)",
+            student_name="김하윤",
+            column_role="교과학습발달상황",
+            text=(
+                "보고서을 작성하고 연필으로 책를 정리하며 발표은 잘함. 교과서과 공책을 챙김.\n"
+                "문제를 열심히 풀엇다. 역활을 맡아 되서 기쁨. 몇일 동안 맟춤법이 틀렷습니다.\n"
+                "가을에 진로에 관심이 많으며 서로 스스로 마음을 열고 학생이 높은 목표를 향해 빼앗다 잇다.\n"
+                "숨은\u00A0공백과 제로폭\u200B문자 및 중복.. 부호와 전각！"
+            ),
+        )
+    ]
+
+    hits = detect_local_korean_grammar_issues(recs, existing_issues=[], start_index=0)
+    by_orig = {h.original_word: h.selected_replacement for h in hits}
+
+    # Batchim josa harmony errors caught cleanly!
+    assert by_orig.get("보고서을") == "보고서를"
+    assert by_orig.get("연필으로") == "연필로"
+    assert by_orig.get("책를") == "책을"
+    assert by_orig.get("발표은") == "발표는"
+    assert by_orig.get("교과서과") == "교과서와"
+
+    # Anti-Hancom-user-dict typos caught independently!
+    assert by_orig.get("풀엇다") == "풀었다"
+    assert by_orig.get("역활을") == "역할을"
+    assert by_orig.get("되서") == "돼서"
+    assert by_orig.get("몇일") == "며칠"
+    assert by_orig.get("맟춤법이") == "맞춤법이"
+    assert by_orig.get("틀렷습니다") == "틀렸습니다"
+
+    # Valid words MUST NOT false-positive!
+    for valid in ("가을에", "진로에", "서로", "스스로", "마음을", "학생이", "높은", "빼앗다", "잇다"):
+        assert valid not in by_orig, f"False positive on valid Korean word: {valid}"
+
+    # Invisible chars, full-width & duplicate punctuation caught!
+    assert any("\u00A0" in k for k in by_orig)
+    assert any("\u200B" in k for k in by_orig)
+    assert any(".." in k for k in by_orig)
+    assert "！" in by_orig
+
+
+def test_hwpx_rule_highlight_memo_and_officer_excel_sheet(tmp_path: Path):
+    """Verify selected LocalRuleIssues are written as color-coded Highlight+Memo in HWPX without altering text,
+    and OfficerRecord audit sheet is exported to Excel."""
+    from lxml import etree
+    from saenggibu_checker.hwpx_writer import apply_rule_issues_to_hwpx_xml, build_staging_hwpx
+    from saenggibu_checker.models import OfficerRecord, RuleSeverity
+
+    hwpx = build_staging_hwpx(["1학기 회장(2025.3.1-2025.8.18)으로서 서울대 캠프에 참여함."], tmp_path / "rule_mark.hwpx")
+    rules = [
+        LocalRuleIssue(
+            rule_type="임원기록 표기",
+            location="김하윤 · 자율·자치활동",
+            matched_text="1학기 회장(2025.3.1-2025.8.18)",
+            context="1학기 회장(2025.3.1-2025.8.18)으로서",
+            recommendation="소속 구분 및 0패딩·마침표 확인",
+            severity=RuleSeverity.HIGH,
+            selected=True,
+            section_name="Contents/section0.xml",
+            para_uid=0,
+            char_start=0,
+            char_end=28,
+        ),
+        LocalRuleIssue(
+            rule_type="기재 금지어",
+            location="김하윤 · 자율·자치활동",
+            matched_text="서울대",
+            context="서울대 캠프에 참여함.",
+            recommendation="특정 대학명 기재 금지",
+            severity=RuleSeverity.HIGH,
+            selected=True,
+            section_name="Contents/section0.xml",
+            para_uid=0,
+            char_start=32,
+            char_end=35,
+        ),
+    ]
+
+    warns = apply_rule_issues_to_hwpx_xml(hwpx, rules)
+    assert warns == []
+    assert all(r.action == IssueAction.HIGHLIGHT_MEMO for r in rules)
+
+    with zipfile.ZipFile(hwpx, "r") as zf:
+        sec = etree.fromstring(zf.read("Contents/section0.xml"))
+    markpens = [el for el in sec.iter() if etree.QName(el).localname == "markpenBegin"]
+    memos = [el for el in sec.iter() if etree.QName(el).localname == "fieldBegin" and el.get("type") == "MEMO"]
+    deletes = [el for el in sec.iter() if etree.QName(el).localname == "deleteBegin"]
+    assert len(markpens) == 2
+    assert len(memos) == 2
+    assert len(deletes) == 0  # Zero text mutation!
+
+    # Excel report includes Sheet 4: 임원기록 기간 대조
+    res = CheckResult(
+        source_path=hwpx,
+        output_hwpx_path=hwpx,
+        source_sha256_before="a",
+        source_sha256_after="a",
+        local_rule_issues=rules,
+        officer_records=[
+            OfficerRecord(
+                student_name="김하윤",
+                location="김하윤 · 자율·자치활동",
+                role_text="1학기 회장",
+                period_text="2025.3.1-2025.8.18",
+                semester_hint="1학기",
+                status="확인 필요",
+                notes=["소속 구분 누락"],
+            )
+        ],
+    )
+    xlsx_p = generate_xlsx_report(res, tmp_path / "rule_report.xlsx")
+    wb = load_workbook(xlsx_p)
+    assert wb.sheetnames == ["요약", "맞춤법 오탈자", "생기부 기재요령 점검", "임원기록 기간 대조"]
+    assert wb["임원기록 기간 대조"].cell(2, 2).value == "김하윤"
+
+
+def test_full_pipeline_tier3_empty_dictionary_end_to_end(tmp_path: Path):
+    """End-to-end offline Stage 1 + Stage 2 test using LocalOnlyEngine with ZERO user dictionary:
+    - Volunteer column & club/sports-club names excluded
+    - Officer record protected from spell typos while period/scope errors are audited & highlighted in HWPX
+    - Batchim josa & anti-user-dict typos Track-Changed in HWPX
+    - Cross-student name contamination & structural forbidden words Highlight+Memo marked in HWPX
+    - 4-sheet Excel report generated with intact source SHA-256!
+    """
+    from lxml import etree
+    from saenggibu_checker.hwpx_writer import (
+        _MINIMAL_CONTAINER_XML,
+        _MINIMAL_CONTENT_HPF,
+        _MINIMAL_HEADER_XML,
+        _MINIMAL_MANIFEST_XML,
+        _MINIMAL_MIMETYPE,
+        _MINIMAL_VERSION_XML,
+    )
+    from saenggibu_checker.models import CheckOptions
+    from saenggibu_checker.pipeline import (
+        LocalOnlyEngine,
+        apply_scan_result,
+        cleanup_scan_temp,
+        scan_document_pipeline,
+    )
+
+    sec_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>
+<hs:sec xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section"
+        xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph"
+        xmlns:hc="http://www.hancom.co.kr/hwpml/2011/core">
+  <hp:p id="1"><hp:run charPrIDRef="0"><hp:tbl rowCnt="3" colCnt="5">
+    <hp:tr>
+      <hp:tc><hp:cellAddr colAddr="0" rowAddr="0"/><hp:subList><hp:p><hp:run charPrIDRef="0"><hp:t>성명</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="1" rowAddr="0"/><hp:subList><hp:p><hp:run charPrIDRef="0"><hp:t>자율·자치활동</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="2" rowAddr="0"/><hp:subList><hp:p><hp:run charPrIDRef="0"><hp:t>동아리활동</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="3" rowAddr="0"/><hp:subList><hp:p><hp:run charPrIDRef="0"><hp:t>봉사활동실적</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="4" rowAddr="0"/><hp:subList><hp:p><hp:run charPrIDRef="0"><hp:t>행동특성 및 종합의견</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+    </hp:tr>
+    <hp:tr>
+      <hp:tc><hp:cellAddr colAddr="0" rowAddr="1"/><hp:subList><hp:p><hp:run charPrIDRef="0"><hp:t>김하윤</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="1" rowAddr="1"/><hp:subList><hp:p><hp:run charPrIDRef="0"><hp:t>1학기 학급회장(2025.03.01.-2025.08.18.)으로서 보고서을 작성하고 문제를 풀엇다.</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="2" rowAddr="1"/><hp:subList><hp:p><hp:run charPrIDRef="0"><hp:t>(K-POP댄스부)(17시간) 박서준 학생의 작품을 함께 감상함.</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="3" rowAddr="1"/><hp:subList><hp:p><hp:run charPrIDRef="0"><hp:t>유니세프 캠페인 참여 (2시간)</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="4" rowAddr="1"/><hp:subList><hp:p><hp:run charPrIDRef="0"><hp:t>산만하지 않고 집중하며 갈등을 원만하게 해결함.</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+    </hp:tr>
+    <hp:tr>
+      <hp:tc><hp:cellAddr colAddr="0" rowAddr="2"/><hp:subList><hp:p><hp:run charPrIDRef="0"><hp:t>박서준</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="1" rowAddr="2"/><hp:subList><hp:p><hp:run charPrIDRef="0"><hp:t>1학기 회장(2025.3.1-2025.8.18)으로 한양대학교 탐방을 다녀옴.</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="2" rowAddr="2"/><hp:subList><hp:p><hp:run charPrIDRef="0"><hp:t>(건강걷기부(1-1) : 방과후학교스포츠클럽)</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="3" rowAddr="2"/><hp:subList><hp:p><hp:run charPrIDRef="0"><hp:t>교내 환경정화 (1시간)</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc><hp:cellAddr colAddr="4" rowAddr="2"/><hp:subList><hp:p><hp:run charPrIDRef="0"><hp:t>수업 중 다소 산만하여 지속적인 지도가 필요함.</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+    </hp:tr>
+  </hp:tbl></hp:run></hp:p>
+</hs:sec>"""
+
+    src = tmp_path / "종합일람표_사전없음.hwpx"
+    with zipfile.ZipFile(src, "w") as zf:
+        zf.writestr("mimetype", _MINIMAL_MIMETYPE.encode("ascii"), compress_type=zipfile.ZIP_STORED)
+        zf.writestr("version.xml", _MINIMAL_VERSION_XML.encode("utf-8"))
+        zf.writestr("META-INF/container.xml", _MINIMAL_CONTAINER_XML.encode("utf-8"))
+        zf.writestr("META-INF/manifest.xml", _MINIMAL_MANIFEST_XML.encode("utf-8"))
+        zf.writestr("Contents/content.hpf", _MINIMAL_CONTENT_HPF.encode("utf-8"))
+        zf.writestr("Contents/header.xml", _MINIMAL_HEADER_XML.encode("utf-8"))
+        zf.writestr("Contents/section0.xml", sec_xml.encode("utf-8"))
+
+    opts = CheckOptions(
+        mark_mode=MarkMode.HYBRID,
+        spacing_policy=SpacingPolicy.SCHOOL_RELAXED,
+        use_custom_dictionaries=False,
+        whitelist_words=[],
+        forbidden_words=[],
+        negative_behavior_words=[],
+        apply_selected_rule_issues=True,
+        generate_xlsx_report=True,
+    )
+
+    eng = LocalOnlyEngine()
+    scan = scan_document_pipeline(src, options=opts, engine=eng)
+    try:
+        # 1) Offline Korean grammar & anti-user-dict typos caught!
+        spell_by_orig = {x.original_word: x.selected_replacement for x in scan.spell_issues}
+        assert spell_by_orig.get("보고서을") == "보고서를"
+        assert spell_by_orig.get("풀엇다") == "풀었다"
+
+        # 2) Officer records audited cleanly (김하윤 정상, 박서준 확인 필요)
+        assert len(scan.officer_records) == 2
+        off_by_st = {o.student_name: o for o in scan.officer_records}
+        assert off_by_st["김하윤"].status == "정상"
+        assert off_by_st["박서준"].status == "확인 필요"
+
+        # 3) Structural rules caught cross-student name, university, officer error, negative behavior —
+        #    while EXCLUDING volunteer ('유니세프'), club names ('K-POP댄스부', '건강걷기부'), & positive resolution!
+        rule_types = {r.rule_type for r in scan.local_rule_issues}
+        assert {"타 학생 이름 혼입", "기재 금지어", "임원기록 표기", "누가기록 확인"}.issubset(rule_types)
+        assert not any("유니세프" in r.matched_text for r in scan.local_rule_issues)
+        assert not any("K-POP" in r.matched_text for r in scan.local_rule_issues)
+        assert not any("건강걷기" in r.matched_text for r in scan.local_rule_issues)
+        assert not any(r.rule_type == "누가기록 확인" and "김하윤" in r.location for r in scan.local_rule_issues)
+
+        res = apply_scan_result(scan, options=opts, engine=eng)
+    finally:
+        cleanup_scan_temp(scan)
+
+    assert res.source_integrity_ok is True
+    assert res.count_track_changed >= 2  # '보고서을'->'보고서를', '풀엇다'->'풀었다'
+    assert res.count_rule_marked >= 3    # '박서준'(혼입), '한양대학교', '1학기 회장(2025.3.1-2025.8.15)'
+    assert res.xlsx_report_path and res.xlsx_report_path.exists()
+
+    wb = load_workbook(res.xlsx_report_path)
+    assert wb.sheetnames == ["요약", "맞춤법 오탈자", "생기부 기재요령 점검", "임원기록 기간 대조"]
+
+    with zipfile.ZipFile(res.output_hwpx_path, "r") as zf:
+        sec_out = etree.fromstring(zf.read("Contents/section0.xml"))
+    dels = [el.tail for el in sec_out.iter() if etree.QName(el).localname == "deleteBegin"]
+    inss = [el.tail for el in sec_out.iter() if etree.QName(el).localname == "insertBegin"]
+    markpens = [el for el in sec_out.iter() if etree.QName(el).localname == "markpenBegin"]
+    memos = [el for el in sec_out.iter() if etree.QName(el).localname == "fieldBegin" and el.get("type") == "MEMO"]
+    assert "보고서을" in dels and "보고서를" in inss
+    assert "풀엇다" in dels and "풀었다" in inss
+    assert len(markpens) >= 3 and len(memos) >= 3

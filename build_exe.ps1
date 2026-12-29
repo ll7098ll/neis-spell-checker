@@ -25,6 +25,8 @@ uv run pyinstaller `
     --hidden-import "pythoncom" `
     --hidden-import "pywintypes" `
     --collect-all "uiautomation" `
+    --collect-all "kiwipiepy" `
+    --collect-all "kiwipiepy_model" `
     --hidden-import "comtypes" `
     --hidden-import "comtypes.stream" `
     --hidden-import "lxml.etree" `
