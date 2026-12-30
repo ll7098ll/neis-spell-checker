@@ -1,4 +1,4 @@
-# 학교생활기록부 점검기의 검사와 저장 구조 · v0.5.2 UI2
+# 학교생활기록부 점검기의 검사와 저장 구조 · v0.5.3 UI2
 
 `pipeline.py`는 파일별로 분석과 저장을 분리한다. `scan_document_pipeline()`은 검토할 항목과 분석 사본을 `ScanResult`에 담는다. `apply_scan_result()`는 선택한 항목으로 새 HWPX를 만들고, 실제 처리 결과를 `CheckResult`로 반환한다. 검사에 사용한 한글 엔진이 종료된 뒤에도 저장할 수 있다.
 
@@ -70,6 +70,14 @@ flowchart TD
 - 표의 **검토 상태** 열과 상세 화면의 **사본 반영**은 같은 `selected`를 제어한다. **확인 완료**는 `reviewed`를 바꾼다. 검토 전용 항목은 확인만 허용한다.
 - `gui.py`의 `_save_estimates()`는 메모리에 있는 문단과 선택한 지적의 복사본으로 예상 반영 계획을 계산한다. `save_preview.py`의 **저장 전 확인**에서 파일별 수정표시·메모·보류 예상 건수, 화면 밖 선택, 미저장 교정어를 안내한다. 미저장 초안이 남은 선택 항목은 편집 전 값으로 처리한다. **사본 만들기**를 실행하면 실제 XML의 보호 범위와 줄바꿈까지 다시 대조하므로 최종 집계가 달라질 수 있다.
 
+- **한글 사본 열기**는 선택한 행의 `output_hwpx_path`가 가리키는 파일이 존재하는지 확인한 뒤 `os.startfile()`로 연다. Windows의 HWPX 기본 앱이 한글 뷰어라면 편집 기능이 제한될 수 있다.
+
+### 문의 화면과 외부 앱
+
+`gui.py`에서 **문의**를 누르면 `contact.py`의 `ContactDialog`가 이메일 주소 `ll7098ll@bonggokcho.com`, [GitHub 공개 문의](https://github.com/ll7098ll/neis-spell-checker/issues), [GitHub 프로필](https://github.com/ll7098ll)을 보여 준다. 인터넷 연결 없이 주소를 확인하고 복사할 수 있다.
+
+**메일 쓰기**, **이슈 열기**, **프로필 열기**를 누르면 `QDesktopServices.openUrl()`이 고정된 `mailto:` 또는 GitHub 주소만 Windows의 기본 앱에 전달한다. 기본 앱을 열 수 없으면 주소 복사를 안내한다. 점검기는 검사 자료, 파일 경로, 보고서를 첨부하지 않으며 이슈를 등록하거나 메일을 보내지 않는다. 브라우저에서 GitHub를 열면 해당 웹사이트에 접속한다. [자료 관리와 오류 제보](PRIVACY.md)에 가상 자료를 이용하는 방법을 정리했다.
+
 ### 세부 규칙과 검토 상태 복원
 
 - `settings.py`의 설정 파일 버전은 6이다. GUI와 CLI는 `review_options()`를 함께 사용한다. 개별 규칙을 제외해도 한글 엔진 자체의 검사까지 끄지는 않는다. `spelling_pairs.py`는 어절 경계와 조사, 일부 활용을 구분한다. 학교 교정어가 기본 목록보다 우선하며 예외어와 학생 보호가 먼저 적용된다.
@@ -118,21 +126,26 @@ HWPX 사본을 만들 때는 한글 연동 여부와 관계없이 `apply_review_
 Windows와 Python 3.12 이상을 기준으로 한다. 실제 한글을 실행하는 통합 테스트를 제외한 회귀 테스트는 다음과 같이 실행한다.
 
 ```powershell
-uv sync --group dev
-uv run pytest -q --ignore=tests/test_e2e_hancom.py --ignore=tests/test_e2e_nocom.py
+uv sync --locked --group dev
+uv run --locked python -m pytest -q tests --ignore=tests/test_e2e_hancom.py --ignore=tests/test_e2e_nocom.py
 ```
 
 | 확인할 동작 | 관련 테스트 |
 |---|---|
+| 문의 화면의 주소 표시와 복사, 외부 앱 열기 | `test_contact.py` |
+| 한글 검사 중 로컬 결과를 펼치고 접을 때 창 크기별 파일 형식 배지 높이 유지 | `test_gui_background.py` |
+| 나눗셈 기호의 원문 위치와 메모 기본 선택 상태 | `test_review_v04.py` |
 | 원문 좌표, 보기 전환, 필터와 선택 유지 | `test_class_overview_ui.py`, `test_gui_review.py` |
-| 미저장 교정어 안내, 좁은 창의 상세 보기, 저장 예상치 | `test_draft_safety.py`, `test_desktop_workflow.py` |
+| 미저장 교정어 안내, 좁은 창의 상세 보기, 저장 예상치와 사본 열기 경로 | `test_draft_safety.py`, `test_desktop_workflow.py` |
 | 읽기 전용 입력, 세션 격리, 파일 확정 | `test_read_only_inputs.py`, `test_record_workflow.py` |
 | 좌표 충돌, 저장한 XML 재검증 | `test_writer_safety.py` |
 
 실제 한글 연동 테스트는 설치 환경에 따라 COM과 No-COM 경로를 별도로 실행한다. 예를 들어 다음 테스트는 가상 문서를 한글에서 열고 모든 변경을 수락한 파일과 거부한 파일을 각각 다시 저장해 본문을 대조한다. 기존 한글 프로세스가 있으면 이 테스트를 건너뛴다.
 
 ```powershell
-uv run pytest -q -rs tests/test_e2e_hancom.py::test_generated_edits_survive_hancom_accept_and_reject
+uv run --locked python -m pytest -q -rs tests/test_e2e_hancom.py::test_generated_edits_survive_hancom_accept_and_reject
 ```
 
 `build_exe.ps1`은 PyInstaller로 `dist_onefile`에 단일 실행 파일을 만든다. 같은 이름의 배포본이 있으면 중단하므로 새 이름은 `-ReleaseName`으로 지정한다. 창과 실행 파일의 아이콘은 `branding.py`와 `assets/checker.ico`에서, 화면의 동작 아이콘과 공통 스타일은 `action_icons.py`와 `desktop_style.py`에서 관리한다.
+
+[Windows 배포 절차](RELEASING.md) · [이번 버전 검수 기록](VERIFICATION.md) · [v0.5.2 한글 2024 화면 검수](https://github.com/ll7098ll/neis-spell-checker/blob/v0.5.2/docs/VERIFICATION.md)

@@ -67,6 +67,19 @@ def _path(name: str) -> QPainterPath:
                     path.lineTo(*point)
         path.closeSubpath()
         circle(12, 12, 3.3)
+    elif name == "mail":
+        box(2, 4.5, 20, 15, 2.5)
+        line(3.5, 7, (12, 13), (20.5, 7))
+    elif name == "external":
+        line(13, 3.5, (20.5, 3.5), (20.5, 11))
+        line(20, 4, (10, 14))
+        line(9, 5, (5.5, 5))
+        path.quadTo(3, 5, 3, 7.5)
+        path.lineTo(3, 18.5)
+        path.quadTo(3, 21, 5.5, 21)
+        path.lineTo(16.5, 21)
+        path.quadTo(19, 21, 19, 18.5)
+        path.lineTo(19, 15)
     elif name == "help":
         circle(12, 12, 9.5)
         path.moveTo(9, 9)

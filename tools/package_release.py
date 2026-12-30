@@ -23,7 +23,7 @@ DOCS = (
     "docs/USER_GUIDE.md", "docs/NEIS_RULES_GUIDE.md", "docs/ARCHITECTURE.md",
     "docs/VERIFICATION.md", "docs/PRIVACY.md", "docs/RELEASING.md", "docs/THIRD_PARTY.md",
     "docs/images/start.png", "docs/images/review.png",
-    "docs/images/compact.png", "docs/images/student.png",
+    "docs/images/compact.png", "docs/images/student.png", "docs/images/contact.png",
     "tools/licenses/GPL-3.0-only.txt", "tools/licenses/LGPL-3.0-only.txt",
 )
 DISTRIBUTIONS = (

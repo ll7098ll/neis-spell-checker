@@ -1,7 +1,7 @@
 [project]
 name = "saenggibu-checker"
-version = "0.5.2"
-description = "100% 오프라인 · 탈사용자사전 학교생활기록부 HWPX 오탈자·기재요령·임원기간 자동 점검기"
+version = "0.5.3"
+description = "학교생활기록부 오탈자·기재요령 오프라인 점검과 한글 수정표시 사본 생성"
 requires-python = ">=3.12"
 dependencies = [
     "kiwipiepy>=0.26.0",
@@ -11,6 +11,10 @@ dependencies = [
     "pywin32>=310",
     "uiautomation>=2.0.29",
 ]
+
+[project.urls]
+Repository = "https://github.com/ll7098ll/neis-spell-checker"
+Issues = "https://github.com/ll7098ll/neis-spell-checker/issues"
 
 [project.scripts]
 saenggibu-checker = "saenggibu_checker.cli:main"

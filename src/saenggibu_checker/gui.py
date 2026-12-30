@@ -64,6 +64,7 @@ from saenggibu_checker import __version__
 from saenggibu_checker.action_icons import draw_inbox, icon, step_icon
 from saenggibu_checker.apply_plan import compile_review_plan
 from saenggibu_checker.branding import application_icon
+from saenggibu_checker.contact import ContactDialog, EMAIL, PROFILE
 from saenggibu_checker.isolated_hancom import IsolatedHancomEngine
 from saenggibu_checker.korean_checker import get_kiwi
 from saenggibu_checker.review_panel import (
@@ -1134,6 +1135,7 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.tabs.tabBar().hide()
         self.steps = []
+        self.step_lines = []
         for i, (label, build) in enumerate((
             ("1   파일과 기준", self._build_tab1_input),
             ("2   검토", self._build_tab2_review),
@@ -1144,6 +1146,7 @@ class MainWindow(QMainWindow):
                 line = QFrame()
                 line.setObjectName("stepLine")
                 line.setFixedSize(20, 1)
+                self.step_lines.append(line)
                 h_layout.addWidget(line)
             step = self._nav_link(" " + label.split(maxsplit=1)[1], "stageLink")
             step.setAccessibleName(label)
@@ -1161,6 +1164,7 @@ class MainWindow(QMainWindow):
         self.btn_settings = QPushButton("점검 규칙 설정")
         self.btn_settings.setIcon(icon("settings"))
         self.btn_settings.setObjectName("settingsBtn")
+        self.btn_settings.setAccessibleName("점검 규칙 설정")
         self.btn_settings.clicked.connect(self._open_settings_dialog)
         help_button = QPushButton("사용 안내")
         self.help_button = help_button
@@ -1170,10 +1174,15 @@ class MainWindow(QMainWindow):
         help_button.setShortcut("F1")
         help_button.setToolTip("사용 안내 (F1)")
         help_button.clicked.connect(self._show_help)
+        self.contact_button = QPushButton("문의")
+        self.contact_button.setObjectName("plainBtn")
+        self.contact_button.setIcon(icon("mail", "#536879"))
+        self.contact_button.setToolTip("이메일과 GitHub 문의처 보기")
+        self.contact_button.clicked.connect(self._show_contact)
         self.btn_finish = QPushButton("검토 종료")
         self.btn_finish.setObjectName("subtleBtn")
         self.btn_finish.clicked.connect(self._finish_session)
-        for button in (self.env_lbl, self.btn_settings, help_button, self.btn_finish):
+        for button in (self.env_lbl, self.btn_settings, help_button, self.contact_button, self.btn_finish):
             h_layout.addWidget(button)
         main_layout.addWidget(header)
         body = QVBoxLayout()
@@ -1218,9 +1227,19 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if hasattr(self, "help_button"):
-            compact = event.size().width() < 1150
+            width = event.size().width()
+            compact = width < 1220
             self.brand_title.setText("생기부 점검기" if compact else "학교생활기록부 점검기")
-            self.help_button.setText("" if compact else "사용 안내")
+            help_label = "" if compact else "사용 안내"
+            if self.help_button.text() != help_label:
+                # Qt resets a button's shortcut when its text changes.
+                self.help_button.setText(help_label)
+                self.help_button.setShortcut("F1")
+            narrow = width < 1090
+            self.steps[0].setText(" 파일" if width < 1010 else " 파일과 기준")
+            self.btn_settings.setText("규칙 설정" if narrow else "점검 규칙 설정")
+            for line in self.step_lines:
+                line.setVisible(not narrow)
             self.review_search.setPlaceholderText("학생·표현 검색" if compact else "번호, 이름, 과목, 표현 검색")
 
     @staticmethod
@@ -2136,6 +2155,11 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Settings & Initial Setup Wizard
     # ------------------------------------------------------------------
+    def _show_contact(self):
+        dialog = ContactDialog(self)
+        dialog.exec()
+        dialog.deleteLater()
+
     def _show_help(self):
         dialog = QDialog(self)
         dialog.setWindowTitle(f"점검기 v{__version__} · 사용 안내")
@@ -2194,11 +2218,24 @@ class MainWindow(QMainWindow):
             "나이스에 직접 반영하세요. 중단 전 이미 저장한 파일은 남습니다.</p>"
             "<p>검사는 이 PC에서 진행하며 분석용 임시 사본을 만듭니다. 검토 종료 시 임시 사본과 검토 상태를 "
             "정리합니다. 저장한 설정과 원본·결과는 남습니다. 엑셀, 수정표시 사본, 출력물의 보관과 폐기에 유의하세요.</p>"
+            "<h3>4. 문의 및 오류 제보</h3>"
+            f"<p>이메일 {EMAIL}<br>GitHub {PROFILE}</p>"
+            "<p>아래 <b>문의</b>에서 주소를 복사하거나 GitHub 이슈와 메일 앱을 열 수 있습니다. "
+            "오류를 설명할 때는 학생 정보가 없는 가상 예시를 사용하세요.</p>"
         )
         layout.addWidget(text)
+        actions = QHBoxLayout()
+        contact = QPushButton("문의")
+        contact.setIcon(icon("mail"))
+        contact.setAutoDefault(False)
+        contact.clicked.connect(self._show_contact)
+        actions.addWidget(contact)
+        actions.addStretch()
         close = QPushButton("닫기")
+        close.setDefault(True)
         close.clicked.connect(dialog.accept)
-        layout.addWidget(close)
+        actions.addWidget(close)
+        layout.addLayout(actions)
         dialog.exec()
         dialog.deleteLater()
 
