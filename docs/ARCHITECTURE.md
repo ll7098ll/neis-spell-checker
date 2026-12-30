@@ -1,76 +1,138 @@
-# 시스템 아키텍처 · 보안 · 빌드 가이드
+# 학교생활기록부 점검기의 검사와 저장 구조 · v0.5.1 UI2
 
-## 1. 전체 파이프라인 구조
+`pipeline.py`는 파일별로 분석과 저장을 분리한다. `scan_document_pipeline()`은 검토할 항목과 분석 사본을 `ScanResult`에 담는다. `apply_scan_result()`는 선택한 항목으로 새 HWPX를 만들고, 실제 처리 결과를 `CheckResult`로 반환한다. 검사에 사용한 한글 엔진이 종료된 뒤에도 저장할 수 있다.
 
 ```mermaid
 flowchart TD
-    A[".hwpx / .hwp 입력"] --> B["hwpx_parser.py + neis_filter.py<br/>표 rowSpan/colSpan 파싱 · 봉사/동아리명 마스킹"]
-    B --> C["table_stitcher.py<br/>나이스 페이지 잘림 자동 연결 · 세그먼트 좌표 보존"]
-
-    C --> D1["Tier 1 / Tier 2<br/>hwp_engine.py / nocom_engine.py<br/>한컴 F8 백그라운드 스캔"]
-    C --> D2["korean_checker.py<br/>오프라인 Kiwi 조사 호응 · 빈발 오타 · 숨은 공백<br/>(한컴 PC 사용자 사전 독립)"]
-    C --> D3["officer_checker.py<br/>임원기록 F8 보호 · 6대 기간 검증 · 교차 대조"]
-    C --> D4["review_rules.py<br/>사전 0% 11대 구조·문맥 생기부 검토"]
-
-    D1 --> E["spacing_filter.py + whitelist.py<br/>NFD 자모 분류 · 문서 반복어 합의 · 중복 제거"]
-    D2 --> E
-    D3 --> F["통합 검토 모델 (ScanResult)"]
-    D4 --> F
-    E --> F
-
-    F --> G["gui.py / cli.py<br/>2단계 교사 선택 검토 + 임원 기간 대조표"]
-    G --> H["hwpx_writer.py / hwp_engine.py<br/>네이티브 수정표시 + 기재요령 형광펜·메모 반영"]
-    G --> I["reporter.py<br/>4시트 Excel 리포트 (수식 인젝션 방어)"]
+    A["HWPX 사본 또는 HWP의 COM 변환본"] --> C["hwpx_parser"]
+    B["XLSX·XLSM 일람표 또는 PDF 텍스트"] --> D["read_only_inputs"]
+    C --> E["CellRecord"]
+    D --> E
+    E --> F["table_stitcher · 검사 문단과 원문 위치"]
+    E --> G["record_checks · 출결과 봉사 실적"]
+    F --> H["맞춤법 검사와 기재요령 점검"]
+    G --> I["ScanResult"]
+    H --> I
+    I --> O["전체 검토 · 학생별 검토"]
+    O --> J["검토 목록 Excel 내보내기 · 인쇄"]
+    O -->|문서 반영 가능| P["저장 전 확인 · 예상 건수"]
+    P -->|사본 만들기| K["apply_plan · 원문과 선택 항목 대조"]
+    K --> L["hwpx_writer · XML 작성과 재검증"]
+    L --> M["새 HWPX 확정"]
+    M -->|보고서 생성 설정| N["결과 Excel 보고서"]
 ```
 
----
+## 입력 형식과 검토 전용 범위
 
-## 2. 모듈 구성
+| 입력 | 분석 방식 | 출력 범위 |
+|---|---|---|
+| HWPX | 분석 사본에서 본문 구역과 표를 읽는다. | 새 HWPX와 선택적 Excel 보고서 |
+| HWP | 한글 COM으로 원본을 열어 임시 HWPX로 저장한다. COM 변환이 불가능하면 분석을 중단한다. | 변환본을 기준으로 새 HWPX와 선택적 Excel 보고서 |
+| XLSX · XLSM | `openpyxl`로 표시된 시트의 저장값을 읽고 병합 범위를 보완한다. 인식한 일람표를 메모리에서 XML 표로 구성해 HWPX 파서를 재사용한다. | 화면 검토와 Excel 보고서 |
+| PDF | `QPdfDocument`의 쪽별 텍스트와 글자 좌표로 `pdf_grid.py`가 학급·단일 헤더·한 줄 학생 행을 검증한다. 경계가 겹치거나 정보가 부족한 쪽은 본문만 표시한다. OCR은 수행하지 않는다. | 텍스트 검토와 Excel 보고서 |
 
-| 모듈 | 역할 |
-|---|---|
-| `src/saenggibu_checker/models.py` | `SpellIssue`, `LocalRuleIssue`, `OfficerRecord`, `CellRecord`, `StitchedParagraph`, `ScanResult`, `CheckResult`, `CheckOptions`, `RuleSeverity` |
-| `src/saenggibu_checker/neis_filter.py` | 봉사활동 전체 제외, 동아리명·학교스포츠클럽명 열/헤더/인라인 접두 마스킹(`orig_offset` 보존) |
-| `src/saenggibu_checker/hwpx_parser.py` | 순수 `lxml` 기반 OWPML(`.hwpx`) 표 구조 파싱, `rowSpan`/`colSpan` 전파, 학생 성명·동아리명 자동 추출 |
-| `src/saenggibu_checker/table_stitcher.py` | 페이지 넘김 잘림 셀 다중 페이지 연결 및 경계 오탈자(`풀│엇다`) 양측 세그먼트 좌표 매핑 |
-| `src/saenggibu_checker/officer_checker.py` | 임원 명칭·기간 F8 오탐 보호 구간 산출 및 6대 임원기록 검증·반 전체 기간 교차 대조 |
-| `src/saenggibu_checker/korean_checker.py` | `kiwipiepy` 오프라인 형태소 분석기 기반 받침 조사 호응 대조 검증, 한컴 사용자 사전 독립 오타 보완, 숨은 공백/중복 부호, 인용 보호 문장 분리기 |
-| `src/saenggibu_checker/review_rules.py` | 사전 0% 구조·문맥 생기부 11대 검토 엔진 (HWPX 원문 문단·문자 좌표 매핑 포함) |
-| `src/saenggibu_checker/spacing_filter.py` | NFD 자모 편집거리 기반 오탈자/문체/띄어쓰기 분류, 연속 공백 전수 검사, 문서 반복 미등재어 합의 |
-| `src/saenggibu_checker/whitelist.py` | 호환 자모 조합, 학생 성명/동적 동아리명/허용 단위 매칭 (다어절 실제 변경 토큰 정밀 대조) |
-| `src/saenggibu_checker/hwp_engine.py` | Tier 1 한컴 COM 고속 멀티워커 백그라운드 엔진 (2014~2024 호환) |
-| `src/saenggibu_checker/nocom_engine.py` | Tier 2 No-COM 직접 `Hwp.exe` + F8 UIA 호환 엔진 (한글 2024 Edu 등) |
-| `src/saenggibu_checker/hwp_compat.py` | Win32/MFC(2014/NEO) 및 WPF(2018~2024) 공용 스텔스 윈도우·UIA 어댑터 |
-| `src/saenggibu_checker/hwpx_writer.py` | 순수 OWPML(KS X 6101) XML 라이터 — 네이티브 `deleteBegin`/`insertBegin` 수정표시 및 색상별 `markpenBegin`+`MEMO` 기록 |
-| `src/saenggibu_checker/pipeline.py` | 3-Tier 엔진 자동 선택, Stage 1(스캔) / Stage 2(선택 적용) 오케스트레이션, 원본 SHA-256 검증, `%TEMP%` 자동 정리 |
-| `src/saenggibu_checker/security.py` | 한컴 다중 버전 설치/COM 탐지, 보안 모듈 등록, `%APPDATA%\HNC\User` 사용자 사전 읽기 전용 진단, PID 격리 정리 |
-| `src/saenggibu_checker/reporter.py` | 4시트 스타일 엑셀(`.xlsx`) 생성기 (XML 제어문자 제거 + 엑셀 수식 인젝션 방어) |
-| `src/saenggibu_checker/gui.py` | PySide6 3단계 데스크톱 GUI (규칙 체크박스 + 임원 기간 대조표 + 폴더/ZIP 일괄 받기) |
-| `src/saenggibu_checker/cli.py` | `saenggibu-checker doctor` / `check` CLI |
+- XLSX와 XLSM에서 숨겨진 시트와 인식할 수 없는 시트는 제외한다. 수식은 재계산하지 않으며 저장된 계산값이 없으면 경고한다. 학생 정보가 충돌하는 행은 귀속을 해제하고 학년·반이 없는 자료는 학급 대조를 제한한다.
+- PDF는 줄바꿈과 읽기 순서가 달라질 수 있다. 검토 가능한 문자가 없으면 OCR이 필요할 수 있음을 안내한다. GUI 작업자는 기존 Qt 애플리케이션을 사용하고 CLI는 필요할 때 만든 인스턴스만 종료한다.
+- 기존 수정표시가 감지된 HWPX와 판독한 서술 문단이 없는 자료도 `ScanResult.read_only_reason`을 설정한다. 파일 전체가 검토 전용이면 `apply_scan_result()`가 저장을 거부한다. 개별 지적은 `review_only`와 `apply_reason`으로 반영 제한과 사유를 구분한다.
 
----
+## 검사용 문장과 원문 위치
 
-## 3. 보안 · 개인정보 보호 불변식
+1. `hwpx_parser.py`는 표의 행·열 병합과 머리글을 분석한다. `CellRecord`는 학생과 항목을 구분하는 `student_key`·`field_key`, 표 위치, 원문 문단과 정규화한 문단을 보관한다. `field_state`는 내용 있음, 빈칸, 귀속 불확실을 구분한다.
+2. `neis_filter.py`와 `table_stitcher.py`는 시스템 문구를 걸러 내고 설정에 따라 봉사 서술과 동아리명 등을 검사 대상에서 제외한다. 페이지 연결 시 열 위치, 머리글, 과목, 학생과 학급 정보의 충돌 여부 및 행 경계를 확인한다. 연결한 논리 셀은 `logical_records`에, 검사할 `StitchedParagraph`는 `staged_paragraphs`에 모은다.
+3. `StitchedParagraph.virtual_text`는 검사 엔진이 읽는 문자열이다. 각 `ParagraphSegment`에는 원문 구역, 문단 번호, 원문 전체와 검사 문자열에서 차지하는 범위가 있다. `source_map.paragraph_view()`는 앞 공백과 한글 자모 조합에 따른 길이 차이를 원문 경계로 복원한다. 정확한 대응이 불가능하면 자모를 조합하기 전 문자열을 사용한다.
+4. HWPX 문단의 키는 `(section_name, para_uid)`다. 파서와 작성기는 `iter_document_paragraphs()`로 각 구역의 문단을 0부터 세며 메모 등 `fieldBegin` 내부 문단은 제외한다. `[char_start, char_end)`는 앞뒤 공백을 포함한 원문에서의 파이썬 문자열 인덱스다. XML 탭과 강제 줄바꿈은 위치 계산 시 각각 공백 한 칸으로 센다.
+5. `resolve_issue_on_stitched_paragraph()`와 `rule_catalog.RecordView.targets()`는 검사 위치를 원문 조각별 `segment_targets`로 변환한다. 페이지 경계를 넘는 항목은 각 조각의 원문과 좌표를 따로 보관한다. GUI는 원문을 표시할 때 Qt 텍스트 커서에 맞춰 UTF-16 위치를 계산한다.
 
-1. **100% 오프라인 보장**: 외부 API/LLM/HTTP 호출 코드가 전혀 없으며, 모든 pytest 스위트(`test_unit_offline.py`, `test_e2e_nocom.py`, `test_e2e_hancom.py`)는 `socket.socket`을 강제 차단한 상태에서 실행됩니다.
-2. **원본 파일 불변(Immutable Source)**: 분석과 수정은 항상 사본에서만 수행하며, 적용 전후 원본 파일의 SHA-256 해시 일치를 검증합니다.
-3. **임시 파일·프로세스 자동 정리**: `%TEMP%\saenggibu_scan_*` 임시 사본은 정상 종료·예외·중단·재실행 시 즉시 삭제되며, 이 도구가 직접 실행한 `Hwp.exe` PID만 격리 추적해 정리합니다(교사가 원래 열어둔 한글 창은 절대 건드리지 않음).
-4. **한컴 개인 설정 비파괴**: PC의 `%APPDATA%\HNC\User\...` 개인 사용자 사전은 읽기 전용 진단만 수행하며 절대 수정·삭제하지 않습니다.
+## 검사와 검토 모델
 
----
+- `CheckOptions`는 학교급·학년도, 학년말 여부, 검사별 설정과 출력 옵션을 담는다. 분석 시작 시 복사하고 `ScanResult.options_snapshot`에 남긴다. `inspection_scope`와 `warnings`에는 인식 범위와 제한 사항이 포함된다.
+- 한글 F8 결과와 `korean_checker.py`, `spacing_filter.py`, `whitelist.py`의 로컬 검사·분류 결과는 `SpellIssue`로 관리한다. 로컬 모드에서는 F8을 생략한다.
+- `review_rules.py`는 논리 셀과 검사 문단을 사용해 기재 표현, 분량, 날짜 등을 검사한다. `class_checks.py`는 누락·중복을 대조하고 `officer_checker.py`는 임원 기록과 기간을 검사한다. 결과는 `LocalRuleIssue`와 `OfficerRecord`에 담긴다.
+- `record_checks.py`는 서술문 필터를 통과하기 전의 표 셀에서 출결·봉사 실적을 확인한다. 봉사 서술 제외와 봉사 실적 대조는 별도 설정이다. 출결·봉사 실적·동아리 유형 추가 검사는 2026학년도 초등 설정에서 지원한다.
+- 분석이 끝나면 파일별로 맞춤법과 기재요령 항목에 각각 `S`와 `R`로 시작하는 `issue_id`를 부여한다. `selected`는 반영 선택, `action`은 처리 상태를 뜻한다. 학생 귀속이 불명확한 항목이나 원문 위치가 없는 지적은 검토 전용으로 남긴다.
 
-## 4. 개발 · 테스트 · 단일 `.exe` 빌드
+### GUI와 CLI
+
+`gui.py`의 `ScanWorkerThread`가 파일별 분석을 수행한다. `review_panel.ReviewIndex`는 파일 경로와 학생 키를 함께 사용한다. 전체 검토, 학생별 검토, 중복 대조, 맞춤법과 기재요령 목록은 같은 지적 객체를 참조한다. 검토 완료 상태와 사본 반영 선택은 별도로 관리한다. 필터 결과가 80행 이상이면 화면에 보이지 않는 상세 표는 해당 탭을 열 때 채운다. 필터가 바뀔 때마다 목록과 내보내기 대상은 갱신한다.
+
+`review_guidance.py`는 학생에 귀속된 기록과 원문 좌표로 찾은 과목을 이용해 영역, 표시 문구, 우선순위를 정한다. 우선순위는 표시 순서와 필터에만 쓰며 교정어를 새로 만들거나 반영 여부를 바꾸지 않는다. `review_widgets.py`는 목록 행을 그리고 원문 좌표가 일치한 강조 범위에만 클릭을 연결한다.
+
+- **검토 목록 저장 · 인쇄**에서 현재 필터, 전체, 확인 완료, 반영 선택 중 하나를 골라 파일별 또는 통합 Excel로 내보낸다. 인쇄 범위는 현재 필터를 따른다. HWPX 생성 전에도 가능하다.
+- 결과 생성에는 필터로 숨겨진 선택도 포함한다. GUI는 분석 때의 옵션에서 출력 폴더, 표시 방식, 보고서 생성 여부를 갱신한다. `ApplyWorkerThread`는 검토 전용 파일을 건너뛰고 파일별 성공·실패·취소를 구분한다.
+- CLI `check`는 `run_check_pipeline()`으로 분석과 적용을 연속 실행한다. 검토 전용 파일에서는 설정에 따라 Excel만 생성하며 `output_hwpx_path`는 비어 있다. `--local-only`는 한글 검사를 생략하므로 HWP 변환을 지원하지 않는다.
+
+### UI2의 원문 연결과 검토 상태
+
+`class_review.py`의 **전체 검토**는 현재 필터에 맞는 지적을 한 행씩 표시한다. 행을 클릭하거나 ↑·↓ 키로 이동하면 원문과 교정안, 확인 이유와 근거가 함께 바뀐다. 창이 넓으면 오른쪽에, 좁으면 목록 아래에 상세 내용을 배치한다. 원문의 다른 강조 범위를 클릭하면 그 지적의 행으로 이동한다. 이름이나 문장이 같은 경우에도 사용자가 고른 지적 객체를 기준으로 연결한다.
+
+- 표에서 학생 이름을 누르거나 Enter를 누르면 해당 지적을 **학생별 검토**에서 연다. 편집할 수 있는 **원문과 제안** 칸을 두 번 클릭하면 교정어 입력칸으로 이동한다.
+- 두 보기에서 `ReviewPanel.drafts`를 공유한다. 초안은 현재 세션의 지적 객체별로 유지한다. **교정어 저장**이나 입력칸의 Enter는 `_commit_replacement()`를 통해 `SpellIssue.selected_replacement`를 갱신하고 `selected`를 켠다. 입력칸을 비워 **메모로 저장**하면 원문에 형광펜과 메모를 남길 수 있다.
+- 표의 **검토 상태** 열과 상세 화면의 **사본 반영**은 같은 `selected`를 제어한다. **확인 완료**는 `reviewed`를 바꾼다. 검토 전용 항목은 확인만 허용한다.
+- `gui.py`의 `_save_estimates()`는 메모리에 있는 문단과 선택한 지적의 복사본으로 예상 반영 계획을 계산한다. `save_preview.py`의 **저장 전 확인**에서 파일별 수정표시·메모·보류 예상 건수, 화면 밖 선택, 미저장 교정어를 안내한다. 미저장 초안이 남은 선택 항목은 편집 전 값으로 처리한다. **사본 만들기**를 실행하면 실제 XML의 보호 범위와 줄바꿈까지 다시 대조하므로 최종 집계가 달라질 수 있다.
+
+### 세부 규칙과 검토 상태 복원
+
+- `settings.py`의 설정 파일 버전은 6이다. GUI와 CLI는 `review_options()`를 함께 사용한다. 개별 규칙을 제외해도 한글 엔진 자체의 검사까지 끄지는 않는다. `spelling_pairs.py`는 어절 경계와 조사, 일부 활용을 구분한다. 학교 교정어가 기본 목록보다 우선하며 예외어와 학생 보호가 먼저 적용된다.
+- `private_checks.py`의 검토 단서는 2026 초등 설정에서 명시적으로 켠 경우에만 생성한다. 해당 지적은 원문·문맥이 비어 있고 문서에 반영할 수 없다. Excel과 인쇄는 내보내기 필터 바깥에 있는 민감 단서도 검사한다. 원본과 HWPX 출력 자체는 익명화하지 않는다.
+- `review_session.py`는 파일 경로와 SHA-256이 같은 경우에만 학생·필드 키, 원문 좌표와 규칙 등의 일치 여부를 확인한다. 중복되는 키와 위치 미확정 항목은 복원하지 않는다. 상태는 실행 중 메모리에만 둔다.
+- `reviewed`와 `selected`는 독립적이다. `review_output.py`가 화면 통계와 인쇄 목록을 만든다. 통합 Excel의 파일별 요약·규칙별 통계·검토 목록·임원 대조는 같은 범위의 지적을 사용한다. 서로 다른 파일의 같은 학생 키나 묶음 ID를 합치지 않는다. 각 원본의 해시를 작성 전후에 확인한 후 새 이름으로 저장한다.
+
+## HWPX 저장과 실패 처리
+
+HWPX 사본을 만들 때는 한글 연동 여부와 관계없이 `apply_review_to_hwpx_xml()`을 호출한다. 저장 단위는 입력 파일 하나다.
+
+1. **사본 준비** — 취소 여부와 원본 SHA-256을 확인한다. 출력 폴더 아래 임시 디렉터리에 분석 사본을 복사하고 분석 당시 사본의 SHA-256과 대조한다. 지적 목록도 복사해 저장 시도 중의 상태를 분리한다.
+2. **원문 대조** — `apply_plan.compile_review_plan()`이 맞춤법과 기재요령 선택을 변경 전 원문에 함께 대조한다. 구역·문단 번호, 문단 전체, 구간 및 해당 조각의 텍스트가 일치해야 한다. 페이지 연결 부분은 한쪽만 바뀌어도 모든 조각을 검증한다. 다른 문단에서 같은 문구를 찾아 대신 적용하지 않는다.
+3. **반영 방식 결정** — `HYBRID`에서는 대치어가 있는 교정을 삭제·삽입 수정표시로 기록한다. 두 조각 중 한쪽만 바뀌면 해당 쪽만 교정한다. 양쪽이 바뀌거나 대치어가 없을 때, 또는 교정이 XML 탭·강제 줄바꿈을 가로지를 때는 형광펜과 메모를 사용한다. `HIGHLIGHT_MEMO` 모드와 기재요령 표시도 이 방식을 사용한다.
+4. **겹침 처리** — 서로 겹치는 본문 교정은 모두 보류한다. 교정으로 길이가 바뀌면 표시 위치를 다시 계산하고 표시 경계가 대치어 안에 놓이면 대치어 전체를 포함한다. 겹치는 형광펜은 구간별 우선순위로 색을 정하고 메모는 각각 유지한다. 구간 불일치, 제어 문자만 있는 범위, 교정 충돌로 보류한 항목은 `REPORT_ONLY`와 사유를 남긴다. 나머지 항목은 계속 처리한다.
+5. **다시 읽어 검증** — `hwpx_writer.py`는 여러 `run`에 걸친 교정을 원문 조각별로 기록한다. 변경본을 다시 열어 모든 문단에서 수정 수락 시 본문이 계획과 일치하고 거부 시 원문이 복원되는지 확인한다. 문단 수와 메모 수, 계획한 형광펜 위치와 색, 변경 표시와 메모의 시작·끝 및 헤더 참조도 확인한다.
+6. **파일 확정** — `verify_hwpx_integrity_fast()`로 필수 XML 구성 요소와 파싱 가능 여부를 확인한다. 선택 항목에 `PENDING`이 남았거나 원본 해시가 달라졌거나 확정 전에 취소가 확인되면 결과를 발행하지 않는다. `_publish()`는 이름이 겹치면 새 번호를 붙인다. 확정 후 처리 상태를 검토 목록에 반영한다.
+
+선택 항목이 모두 보류되면 변경 없는 사본이 생성될 수 있다. 실제 반영 여부는 `CheckResult`의 처리 건수와 사유로 확인한다. XML 검증은 한글에서의 화면 배치나 버전별 수정 수락·거부 동작까지 검증하지 않는다.
+
+`reporter.py`는 요약, 맞춤법 오탈자, 생기부 기재요령 점검 시트를 만들고 자료가 있으면 임원기록 기간 대조와 중복 묶음을 추가한다. 결과 Excel도 임시 폴더에서 준비한다. 보고서 작성 도중 취소하거나 원본이 바뀌면 두 파일 모두 확정하지 않는다. 같은 이름이 먼저 사용된 경우 새 결과 이름으로 보고서를 다시 만든다. 보고서 작성이나 발행만 실패하면 검증된 HWPX는 저장하고 경고를 반환한다.
+
+## 백그라운드 실행과 병렬 처리
+
+- GUI에서 한글 연동을 켜고 HWPX 하나를 분석하면 한글 연결과 로컬 분석을 동시에 시작한다. 미리 본 결과와 최종 결과는 임시 폴더를 공유하지 않는다. **먼저 보기**에서는 메모리에 준비한 원문과 지적을 읽을 수 있고 한글 검사는 계속된다. **한글 중단 · 현재 결과로 검토**를 누르면 원본 해시를 대조하고 추가 검사를 취소한다. 늦게 도착한 결과가 편집 상태를 덮어쓰지 않는다.
+- 파일 단위 로컬 전용 및 읽기 전용 작업은 최대 두 작업열로 나눈다. PDF는 한 작업열에서 읽고 Kiwi 모델의 호출은 잠금으로 직렬화한다. 원래 파일 순서로 결과를 모은다.
+- 기본 맞춤법 검사 경로인 `isolated_hancom.py`는 별도 프로세스에서 한글을 시작한다. `desktop_worker.py`는 Windows의 비대화형 데스크톱을 만들고 작업 프로세스와 COM 창이 같은 전용 데스크톱에 있는지 확인한다. 작업 화면으로 전환하거나 그 화면에서 키보드 포커스를 조작하지 않는다. 한글이 같은 인스턴스를 재사용하거나 버전이 일치하지 않으면 작업 수를 줄인다.
+- 자료와 결과는 상속한 로컬 파이프로 전달한다. `scan_wire.py`는 허용한 자료형만 JSON으로 변환한다. 실행 인자에는 학생 자료가 들어가지 않는다. 파일 사본의 소유권과 문서 반영은 항상 점검기 본체에 있다.
+- `scan_partition.py`는 본문 문단 전체를 유지한다. 일반 학급 분량에서는 어절 수, 경계와 앞 문맥의 재검사 비용, 작업자 시작 지연을 합산해 가장 오래 걸릴 구간의 예상 부하를 최소화한다. 긴 단일 토큰과 512문단을 넘는 자료 등에는 글자 수 기반 분할을 쓴다. 한글이 준비되는 대로 첫 구간부터 배정한다. 늦은 연결 실패로 남은 구간은 정상 작업자에게 재배정한다. 검사 범위에는 경계에서 앞뒤 문단을 한 개씩 더 포함한다. 전역 문단 번호, 원문 위치, 지적 유형과 대치어 등을 대조한 뒤 각 구간이 담당한 문단의 결과만 원래 순서대로 남긴다. 불일치하면 전체 문단을 순서대로 다시 검사한다.
+- 띄어쓰기 일관성은 멀리 떨어진 앞 문단의 표기에도 영향을 받는다. `compact_plan()`은 같은 말의 붙여 쓴 형태와 띄어 쓴 형태를 찾아 첫 표기가 들어 있는 앞 문장을 원래 순서대로 추가한다. 인용·괄호·날짜 등으로 문장 경계가 불명확하면 앞 문단을 통째로 추가한다. 이 추가 문장들은 검사를 위한 문맥으로만 사용한다. 본문 결과를 추릴 때 이들의 지적은 제거하며 학생이나 위치를 다시 부여하지 않는다.
+- GUI에서 한 개의 HWPX를 경고 없이 병렬 검사하면 `f8_snapshot.py`가 로컬 판정과 사용자 편집 전의 구간별 한글 지적을 메모리에 보관한다. 같은 경로에 대해 사용자가 변경 구간 재점검을 선택한 경우에만 직전 결과를 전달한다. 한글 버전, 개인 사전 파일 내용, 최초 검사 후 30분 이내 여부와 구간별 전체 요청의 SHA-256을 대조한다. 재사용한 구간도 경계 검증을 거친다. 경계 불일치나 재사용 중 사전 변경이 확인되면 문서 전체를 다시 읽는다. 한글 자체의 모든 설정 변화를 감지할 수는 없으므로 설정을 바꾼 뒤에는 전체 재점검을 사용한다.
+- 임시 검사 문자열 끝에 확인용 오타를 넣고 그 문단에 도달한 것을 확인한 뒤 제거한다. 화면과 보고서 및 수정표시에는 포함하지 않는다. 도중에 한글 연결이 끊기거나 경고가 있으면 해당 구간을 다시 검사한다. 취소하면 재검사하지 않는다.
+- 기재요령 검사는 별도 스레드에서 한글 검사와 병행한다. 로컬 문법과 한글 지적의 병합, 반복어 판정은 구간 결과를 결합한 뒤 문서 전체에서 수행한다. 구형 HWP 파일 변환은 파일 접근 승인 절차를 유지한다.
+- 한글 제안과 원문 좌표가 일치하는 로컬 검출 결과를 먼저 병합한다. 독립된 근거 없이 글자가 바뀌는 대치어는 제안을 보존한 채 선택 해제한다.
+
+## 엔진과 임시 파일의 소유 범위
+
+- `create_best_engine()`은 설치 진단과 대체 모드 허용 설정에 따라 COM, No-COM, 로컬 중 하나를 고른다. XLSX·XLSM·PDF 분석은 전달받은 엔진과 무관하게 로컬 모드를 쓴다.
+- 파이프라인이 직접 만든 엔진은 해당 호출에서 닫는다. 외부에서 전달한 엔진은 호출자가 닫는다. GUI 분석 작업자와 CLI는 여러 파일에서 엔진을 공유한 뒤 정리한다.
+- COM은 자동화 객체의 창 핸들에서 얻은 PID가 실행 전 목록에 없는 한글 프로세스인지 확인한다. 전용 창을 확인할 수 없으면 시작을 중단한다. 종료 시 추적 중인 인스턴스의 문서와 창이 각각 하나 이하일 때만 `Quit()`을 요청한다.
+- No-COM은 검사 문단으로 임시 HML을 만들고 새 프로세스와 임시 문서 제목으로 창을 찾는다. 기존 한글 창이 재사용되면 자동 조작을 중단하고 경고한다. 닫기 요청 전에도 제목, PID, 창 핸들을 다시 확인한다. 두 엔진의 정상 정리 경로에서 PID만으로 강제 종료하지 않는다.
+- 분석 사본은 세션 디렉터리의 `.owner` 파일을 잠가 관리한다. 분석 중 예외가 나면 세션을 해제한다. 직접 `scan_document_pipeline()`을 호출한 쪽은 검토가 끝나면 `cleanup_scan_temp()`를 호출한다. 일괄 실행은 `finally`에서, GUI는 검토 초기화와 종료 시 정리한다. GUI 시작 시에는 소유 표시와 잠금 해제 여부를 확인한 이전 세션만 정리 대상으로 삼는다. 파일 잠금이나 비정상 종료로 임시 파일이 남을 수 있다.
+
+## 개발 및 검증
+
+Windows와 Python 3.12 이상을 기준으로 한다. 실제 한글을 실행하는 통합 테스트를 제외한 회귀 테스트는 다음과 같이 실행한다.
 
 ```powershell
-# 1. 개발 환경 동기화
-uv sync
-
-# 2. 전체 테스트 (오프라인 20건 + 설치된 한컴 E2E 자동 실행)
-uv run pytest -v -p no:faulthandler
-
-# 3. 단일 포터블 .exe 빌드 (kiwipiepy 오프라인 모델 + uiautomation 포함)
-powershell -ExecutionPolicy Bypass -File build_exe.ps1
+uv sync --group dev
+uv run pytest -q --ignore=tests/test_e2e_hancom.py --ignore=tests/test_e2e_nocom.py
 ```
 
-- 빌드 결과물: `dist_onefile\학교생활기록부_오탈자_점검기.exe` 및 루트 `학교생활기록부_오탈자_점검기.exe`
-- `.gitignore` 정책상 대용량 바이너리(`.exe`, `.zip`, `.dll`) 및 테스트용 개인정보 문서(`.hwpx`, `.hwp`, `.xlsx`)는 Git 저장소에 커밋하지 않고, 빌드된 `.exe`는 **GitHub Releases**에 첨부하여 배포합니다.
+| 확인할 동작 | 관련 테스트 |
+|---|---|
+| 원문 좌표, 보기 전환, 필터와 선택 유지 | `test_class_overview_ui.py`, `test_gui_review.py` |
+| 미저장 교정어 안내, 좁은 창의 상세 보기, 저장 예상치 | `test_draft_safety.py`, `test_desktop_workflow.py` |
+| 읽기 전용 입력, 세션 격리, 파일 확정 | `test_read_only_inputs.py`, `test_record_workflow.py` |
+| 좌표 충돌, 저장한 XML 재검증 | `test_writer_safety.py` |
+
+실제 한글 연동 테스트는 설치 환경에 따라 COM과 No-COM 경로를 별도로 실행한다. 예를 들어 다음 테스트는 가상 문서를 한글에서 열고 모든 변경을 수락한 파일과 거부한 파일을 각각 다시 저장해 본문을 대조한다. 기존 한글 프로세스가 있으면 이 테스트를 건너뛴다.
+
+```powershell
+uv run pytest -q -rs tests/test_e2e_hancom.py::test_generated_edits_survive_hancom_accept_and_reject
+```
+
+`build_exe.ps1`은 PyInstaller로 `dist_onefile`에 단일 실행 파일을 만든다. 같은 이름의 배포본이 있으면 중단하므로 새 이름은 `-ReleaseName`으로 지정한다. 창과 실행 파일의 아이콘은 `branding.py`와 `assets/checker.ico`에서, 화면의 동작 아이콘과 공통 스타일은 `action_icons.py`와 `desktop_style.py`에서 관리한다.

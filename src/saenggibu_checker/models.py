@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
+
+if TYPE_CHECKING:
+    from .f8_snapshot import F8Snapshot
 
 
 class MarkMode(str, Enum):
@@ -33,6 +37,7 @@ class RuleSeverity(str, Enum):
 class IssueKind(str, Enum):
     """Fine-grained classification of each detected item for teacher review."""
 
+    REVIEW_SPELLING = "표기 확인"
     TYPO = "심각한 오탈자"  # 철자/입력오타/어미·조사 오류 등 명백한 오탈자
     NO_SUGGESTION = "오탈자 의심(대치어 없음)"  # 심한 오타 등 추천어 없음
     OBVIOUS_SPACING = "연속 공백·명백한 띄어쓰기"  # 2칸 이상 연속 공백, 전각/숨은 공백, 문장부호 앞 공백, 조사·어미 분리
@@ -125,7 +130,25 @@ class CheckOptions:
     output_dir: Path | None = None
     step_timeout_sec: float = 15.0
     max_steps: int = 5000
-    stealth_background: bool = True  # Run Hancom invisibly in background (zero visible window / focus steal)
+    stealth_background: bool = True  # Request background Hancom spell checking
+    school_year: int = 2026
+    check_missing: bool = True
+    check_extended_duplicates: bool = False
+    check_additional_rules: bool = True
+    check_perspective: bool = True
+    check_calendar: bool = True
+    check_attendance: bool = False
+    check_volunteer_records: bool = False
+    check_club_records: bool = False
+    year_end: bool = False
+    custom_char_limits: dict[str, int] = field(default_factory=dict)
+    allowed_organizations: list[str] = field(default_factory=list)
+    school_corrections: dict[str, str] = field(default_factory=dict)
+    disabled_rules: list[str] = field(default_factory=list)
+    min_school_days: int = 0
+    check_private_records: bool = False
+    check_paste_traces: bool = False
+    check_near_duplicates: bool = False
 
 
 @dataclass(slots=True)
@@ -160,7 +183,14 @@ class SpellIssue:
     para_uid: int = -1  # 0-based global <hp:p> index inside section_name for exact XML writing
     is_stitched_boundary: bool = False  # True when issue straddles a page-split join boundary
     display_original: str = ""  # Optional display string with visual marker (e.g. "풀│엇다")
-    segment_targets: list[dict] = field(default_factory=list)  # Exact per-segment mapping for stitched lines
+    segment_targets: list[dict] = field(default_factory=list)
+    issue_id: str = ""
+    apply_reason: str = ""
+    student_key: str = ""
+    field_key: str = ""
+    review_only: bool = False
+    reviewed: bool = False
+    rule_id: str = ""
 
 
 @dataclass(slots=True)
@@ -183,6 +213,16 @@ class LocalRuleIssue:
     char_start: int = -1
     char_end: int = -1
     segment_targets: list[dict] = field(default_factory=list)
+    issue_id: str = ""
+    apply_reason: str = ""
+    student_key: str = ""
+    field_key: str = ""
+    review_only: bool = False
+    rule_id: str = ""
+    group_id: str = ""
+    basis: str = ""
+    subject: str = ""
+    reviewed: bool = False
 
 
 @dataclass(slots=True)
@@ -200,6 +240,7 @@ class OfficerRecord:
     status: str = "정상"  # "정상" | "확인 필요"
     notes: list[str] = field(default_factory=list)
     context: str = ""
+    student_key: str = ""
 
 
 @dataclass(slots=True)
@@ -225,6 +266,14 @@ class CellRecord:
     is_first_data_row: bool = False
     is_last_data_row: bool = False
     club_names: list[str] = field(default_factory=list)  # Dynamically extracted club/sports-club names for this row/cell
+    student_key: str = ""
+    grade: str = ""
+    class_no: str = ""
+    student_no: str = ""
+    field_key: str = ""
+    field_state: str = "present"
+    raw_paragraphs: list[str] = field(default_factory=list)
+    header_path: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)
@@ -239,6 +288,24 @@ class ParagraphSegment:
     virtual_start: int
     virtual_end: int
     orig_offset: int = 0  # Offset into orig_para_text where this slice begins
+    # Raw offsets for each virtual boundary, only when normalization changed lengths.
+    source_boundaries: tuple[int, ...] = ()
+
+    def source_range(self, start: int, end: int) -> tuple[int, int]:
+        if not self.virtual_start <= start <= end <= self.virtual_end:
+            raise ValueError("원문 조각 범위를 벗어났습니다.")
+        lo, hi = start - self.virtual_start, end - self.virtual_start
+        if self.source_boundaries:
+            return self.source_boundaries[lo], self.source_boundaries[hi]
+        return self.orig_offset + lo, self.orig_offset + hi
+
+    def virtual_range(self, start: int, end: int) -> tuple[int, int]:
+        if self.source_boundaries:
+            lo = max(0, bisect_right(self.source_boundaries, start) - 1)
+            hi = min(len(self.source_boundaries) - 1, bisect_left(self.source_boundaries, end))
+        else:
+            lo, hi = start - self.orig_offset, end - self.orig_offset
+        return self.virtual_start + lo, self.virtual_start + hi
 
 
 @dataclass(slots=True)
@@ -272,6 +339,16 @@ class ScanResult:
     engine_mode: str = "COM 고속 모드"
     stitched_cell_count: int = 0
     hancom_user_dict_notice: str = ""
+    records: list[CellRecord] = field(default_factory=list, repr=False)
+    school_level: str = "high"
+    school_year: int = 2026
+    inspection_scope: list[str] = field(default_factory=list)
+
+    staged_paragraphs: list[StitchedParagraph] = field(default_factory=list, repr=False)
+    working_sha256: str = ""
+    options_snapshot: CheckOptions | None = None
+    read_only_reason: str = ""
+    f8_snapshot: F8Snapshot | None = field(default=None, repr=False, compare=False)
 
     @property
     def count_selected(self) -> int:
@@ -299,7 +376,7 @@ class CheckResult:
     """Stage 2 (Apply) final output result for one document."""
 
     source_path: Path
-    output_hwpx_path: Path
+    output_hwpx_path: Path | None
     xlsx_report_path: Path | None = None
     source_sha256_before: str = ""
     source_sha256_after: str = ""
@@ -316,6 +393,10 @@ class CheckResult:
     engine_mode: str = "COM 고속 모드"
     stitched_cell_count: int = 0
     hancom_user_dict_notice: str = ""
+    records: list[CellRecord] = field(default_factory=list, repr=False)
+    school_level: str = "high"
+    school_year: int = 2026
+    inspection_scope: list[str] = field(default_factory=list)
 
     @property
     def count_track_changed(self) -> int:
@@ -342,7 +423,7 @@ class CheckResult:
 
     @property
     def count_report_only(self) -> int:
-        return sum(1 for x in self.spell_issues if x.action == IssueAction.REPORT_ONLY)
+        return sum(1 for x in (*self.spell_issues, *self.local_rule_issues) if x.action == IssueAction.REPORT_ONLY)
 
     @property
     def source_integrity_ok(self) -> bool:

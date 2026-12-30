@@ -381,3 +381,43 @@ def test_e2e_exact_paragraph_binding_on_duplicate_unchecked_first(tmp_path: Path
     time.sleep(0.3)
     assert get_running_hwp_pids() - pre_pids == set()
     assert set(Path(tempfile.gettempdir()).glob("saenggibu_scan_*")) - pre_temps == set()
+
+
+def test_generated_edits_survive_hancom_accept_and_reject(tmp_path: Path):
+    """Reopen a synthetic file with Hancom, resolve edits and inspect the resaved document."""
+    from saenggibu_checker.pipeline import LocalOnlyEngine
+    from saenggibu_checker.hwpx_parser import parse_hwpx_structure
+
+    if get_running_hwp_pids():
+        pytest.skip("A private Hancom session is required.")
+    src = tmp_path / "source.hwpx"
+    initial = "오늘 문제를 풀엇다."
+    corrected = "오늘 문제를 풀었다."
+    with HancomSpellEngine(stealth=True) as engine:
+        hwp = engine._hwp
+        assert hwp.SetTextFile(initial, "TEXT", "")
+        assert hwp.SaveAs(str(src), "HWPX", "")
+        hwp.Clear(1)
+        del hwp
+    result = run_check_pipeline(src, options=CheckOptions(
+        generate_xlsx_report=False, enable_local_rules=False,
+    ), engine=LocalOnlyEngine())
+    assert result.count_track_changed == 1
+    for command, expected in (("TrackChangeApplyAll", corrected), ("TrackChangeCancelAll", initial)):
+        target = tmp_path / (command + ".hwpx")
+        with HancomSpellEngine(stealth=True) as engine:
+            hwp = engine._hwp
+            assert engine._open_with_security_guard(result.output_hwpx_path, "HWPX")
+            # Limit confirmation handling to the specific edit action in this test.
+            previous = hwp.SetMessageBoxMode(0x00010010)
+            try:
+                hwp.HAction.Run(command)
+            finally:
+                hwp.SetMessageBoxMode(previous)
+            assert hwp.SaveAs(str(target), "HWPX", "")
+            hwp.Clear(1)
+            del hwp
+        records, _ = parse_hwpx_structure(target)
+        assert [r.text for r in records if not r.is_system_cell] == [expected]
+        stats = _inspect_hwpx_marks(target)
+        assert stats["delete_count"] == stats["insert_count"] == 0

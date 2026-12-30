@@ -1,23 +1,38 @@
-﻿$ErrorActionPreference = "Stop"
-Set-Location $PSScriptRoot
+﻿param(
+    [string]$ReleaseName = "학교생활기록부_점검기_v0.5.1_UI2"
+)
+$ErrorActionPreference = "Stop"
+Set-Location -LiteralPath $PSScriptRoot
+if ($ReleaseName -notmatch '^[가-힣A-Za-z0-9._-]+$' -or $ReleaseName -in @(".", "..")) {
+    throw "배포 파일명을 확인하세요."
+}
 
-Write-Output "=== Building SINGLE-FILE portable Windows app: 학교생활기록부_오탈자_점검기.exe ==="
-
-# Build into dist_onefile to avoid conflict if a previous build is currently open
+# Keep previous binaries and build directories intact.
 $outDist = Join-Path $PSScriptRoot "dist_onefile"
-if (Test-Path $outDist) { Remove-Item $outDist -Recurse -Force -ErrorAction SilentlyContinue }
-if (Test-Path "build") { Remove-Item "build" -Recurse -Force -ErrorAction SilentlyContinue }
-
-uv run pyinstaller `
+$buildRoot = Join-Path $PSScriptRoot "build"
+$distExe = Join-Path $outDist "$ReleaseName.exe"
+if (Test-Path -LiteralPath $distExe) {
+    throw "기존 배포본을 유지합니다. -ReleaseName 옵션으로 새 파일명을 지정하세요."
+}
+$python = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
+if (-not (Test-Path -LiteralPath $python)) { throw "uv sync --locked --group dev 명령으로 개발 환경을 준비하세요." }
+$optionalAssets = @()
+if (Test-Path -LiteralPath "assets\FilePathCheckerModule.dll" -PathType Leaf) {
+    $optionalAssets = @("--add-data", "assets\FilePathCheckerModule.dll;assets")
+}
+& $python -m PyInstaller `
     --noconfirm `
-    --clean `
+    --workpath "$buildRoot" `
+    --specpath "$PSScriptRoot" `
     --onefile `
     --windowed `
+    --icon "assets\checker.ico" `
     --distpath "$outDist" `
-    --name "학교생활기록부_오탈자_점검기" `
+    --name "$ReleaseName" `
     --paths "src" `
-    --add-data "config;config" `
-    --add-data "assets;assets" `
+    --add-data "config\whitelist_default.txt;config" `
+    --add-data "config\forbidden_words_default.txt;config" `
+    @optionalAssets `
     --hidden-import "win32com" `
     --hidden-import "win32com.client" `
     --hidden-import "win32gui" `
@@ -36,7 +51,8 @@ uv run pyinstaller `
     --exclude-module "PySide6.QtWebEngineWidgets" `
     --exclude-module "PySide6.QtWebEngineQuick" `
     --exclude-module "PySide6.QtWebChannel" `
-    --exclude-module "PySide6.QtPdf" `
+    --hidden-import "PySide6.QtPrintSupport" `
+    --hidden-import "PySide6.QtPdf" `
     --exclude-module "PySide6.QtPdfWidgets" `
     --exclude-module "PySide6.QtQml" `
     --exclude-module "PySide6.QtQuick" `
@@ -62,15 +78,5 @@ if ($LASTEXITCODE -ne 0) {
     throw "PyInstaller --onefile build failed with exit code $LASTEXITCODE"
 }
 
-$distExe = Join-Path $outDist "학교생활기록부_오탈자_점검기.exe"
-$rootExe = Join-Path $PSScriptRoot "학교생활기록부_오탈자_점검기.exe"
-Copy-Item $distExe $rootExe -Force
-
-# Clean old onedir dist folder & shortcut if not currently in use
-$oldDist = Join-Path $PSScriptRoot "dist"
-if (Test-Path $oldDist) { Remove-Item $oldDist -Recurse -Force -ErrorAction SilentlyContinue }
-$oldLnk = Join-Path $PSScriptRoot "학교생활기록부 오탈자 점검기.lnk"
-if (Test-Path $oldLnk) { Remove-Item $oldLnk -Force -ErrorAction SilentlyContinue }
-
-$sizeMB = [math]::Round((Get-Item $rootExe).Length / 1MB, 1)
-Write-Output "=== Single-file build complete: $rootExe (${sizeMB} MB) ==="
+$sizeMB = [math]::Round((Get-Item -LiteralPath $distExe).Length / 1MB, 1)
+Write-Output "배포본 생성 완료 $distExe ($sizeMB MB)"

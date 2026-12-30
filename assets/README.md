@@ -1,6 +1,9 @@
-# Hancom Security Module (`FilePathCheckerModule.dll`)
+# 한글 자동화용 보안 모듈
 
-한컴오피스 한글 자동화(COM) 실행 시 매 파일마다 뜨는 보안 접근 허용 팝업을 생략하기 위해 한컴 공식 보안 모듈(`FilePathCheckerModule.dll`)을 사용합니다.
+HWPX의 로컬 검사와 사본 저장에는 별도 모듈이 필요하지 않습니다. 한글 자동화를 사용할 때는 PC의 보안 설정에 따라 문서 접근 확인 창이 나타날 수 있습니다. 열려는 파일과 경로를 확인한 뒤 학교의 보안 기준에 따라 처리하세요.
 
-- **일반 사용자(교사)**: GitHub **Releases**에서 배포되는 `학교생활기록부_오탈자_점검기.exe`를 내려받아 바로 실행하시면 됩니다.
-- **소스에서 직접 실행·빌드하는 개발자**: 한컴 개발자 포털 등에서 공식 `FilePathCheckerModule.dll`을 받아 이 폴더(`assets/FilePathCheckerModule.dll`)에 위치시킨 뒤 실행하거나 `build_exe.ps1`로 빌드하세요. (없어도 동작하며, 최초 파일 열기 시 한글 보안 창에서 `[모두 허용]`을 클릭하면 됩니다.)
+이 실행 파일에는 `FilePathCheckerModule.dll`이 포함돼 있지 않습니다. 한글 검사를 사용할 수 없으면 HWPX로 저장한 파일을 로컬 모드에서 검토할 수 있습니다. HWP 자체를 읽으려면 한글 COM 변환이 필요합니다.
+
+## 직접 빌드하는 경우
+
+기관에서 배포를 허용한 공식 모듈이 있으면 빌드 전에 `assets/FilePathCheckerModule.dll`에 둡니다. `build_exe.ps1`은 파일이 있을 때만 포함합니다. 자동화 시 프로그램이 모듈을 찾으면 현재 사용자 계정의 한글 모듈 경로에 등록할 수 있습니다.

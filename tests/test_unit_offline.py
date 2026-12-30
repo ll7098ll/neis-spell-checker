@@ -424,7 +424,7 @@ def test_gui_streamlined_and_setup_wizard_headless(tmp_path: Path):
 
     # Verify streamlined 2-tab SetupRulesDialog opens cleanly and collects user edits
     dlg = SetupRulesDialog(AppSettings.defaults(), first_run=False)
-    assert dlg.tabs.count() == 2
+    assert dlg.tabs.count() == 3
     assert win.rule_tabs.count() == 2  # Subtab A (기재요령) + Subtab B (임원기록 기간 대조표)
     collected = dlg._collect_settings()
     assert collected.setup_completed is True

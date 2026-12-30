@@ -17,7 +17,7 @@ from pathlib import Path
 from saenggibu_checker.paths import get_config_dir
 from saenggibu_checker.whitelist import normalize_hwp_token
 
-SETTINGS_VERSION = 3
+SETTINGS_VERSION = 6
 
 # Built-in reference presets (only used when user explicitly enables optional custom overrides or in legacy tests)
 DEFAULT_FORBIDDEN_CATEGORIES: dict[str, list[str]] = {
@@ -97,7 +97,7 @@ class AppSettings:
     version: int = SETTINGS_VERSION
     setup_completed: bool = True  # No mandatory first-run dictionary popup!
     use_custom_dictionaries: bool = False  # OFF by default: run purely on structural/contextual rules!
-    school_level: str = "high"  # "elementary" | "middle" | "high"
+    school_level: str = "elementary"  # "elementary" | "middle" | "high"
     officer_separator_pref: str = "auto"  # "auto" | "-" | "~"
     exclude_volunteer_all: bool = True
     exclude_club_names: bool = True
@@ -130,6 +130,25 @@ class AppSettings:
     merge_split_table_cells: bool = True
     apply_selected_rule_issues: bool = True
 
+    school_year: int = 2026
+    check_missing: bool = True
+    check_extended_duplicates: bool = True
+    check_additional_rules: bool = True
+    check_perspective: bool = True
+    check_calendar: bool = True
+    check_attendance: bool = False
+    check_volunteer_records: bool = False
+    check_club_records: bool = False
+    year_end: bool = False
+    custom_char_limits: dict[str, int] = field(default_factory=dict)
+    allowed_organizations: list[str] = field(default_factory=list)
+    school_corrections: dict[str, str] = field(default_factory=dict)
+    disabled_rules: list[str] = field(default_factory=list)
+    min_school_days: int = 0
+    check_private_records: bool = False
+    check_paste_traces: bool = False
+    check_near_duplicates: bool = False
+
     @classmethod
     def defaults(cls, setup_completed: bool = True) -> "AppSettings":
         return cls(setup_completed=setup_completed)
@@ -142,7 +161,8 @@ class AppSettings:
 
     def to_dict(self) -> dict:
         return {
-            "version": self.version,
+            "version": SETTINGS_VERSION,
+            **self.review_options(),
             "setup_completed": bool(self.setup_completed),
             "use_custom_dictionaries": bool(self.use_custom_dictionaries),
             "school_level": str(self.school_level or "high"),
@@ -171,6 +191,28 @@ class AppSettings:
             "apply_selected_rule_issues": bool(self.apply_selected_rule_issues),
         }
 
+    def review_options(self) -> dict:
+        return {
+            "school_year": self.school_year,
+            "custom_char_limits": dict(self.custom_char_limits),
+            "allowed_organizations": list(self.allowed_organizations),
+            "school_corrections": dict(self.school_corrections),
+            "disabled_rules": list(self.disabled_rules),
+            "min_school_days": self.min_school_days,
+            "check_private_records": self.check_private_records,
+            "check_paste_traces": self.check_paste_traces,
+            "check_near_duplicates": self.check_near_duplicates,
+            "check_missing": self.check_missing,
+            "check_extended_duplicates": self.check_extended_duplicates,
+            "check_additional_rules": self.check_additional_rules,
+            "check_perspective": self.check_perspective,
+            "check_calendar": self.check_calendar,
+            "check_attendance": self.check_attendance,
+            "check_volunteer_records": self.check_volunteer_records,
+            "check_club_records": self.check_club_records,
+            "year_end": self.year_end,
+        }
+
     @classmethod
     def from_dict(cls, data: dict) -> "AppSettings":
         raw_cats = data.get("forbidden_categories")
@@ -185,16 +227,50 @@ class AppSettings:
         else:
             cats = copy.deepcopy(DEFAULT_FORBIDDEN_CATEGORIES)
 
-        school_lv = str(data.get("school_level", "high"))
+        school_lv = str(data.get("school_level", cls.school_level))
         if school_lv not in ("elementary", "middle", "high"):
-            school_lv = "high"
+            school_lv = cls.school_level
 
         off_sep = str(data.get("officer_separator_pref", "auto"))
         if off_sep not in ("auto", "-", "~"):
             off_sep = "auto"
 
+        year = str(data.get("school_year", 2026))
+        limits = data.get("custom_char_limits")
+        corrections = data.get("school_corrections")
+        days = data.get("min_school_days")
+
+        def strings(key: str) -> list[str]:
+            values = data.get(key)
+            return _dedupe_clean([v for v in values if isinstance(v, str)]) if isinstance(values, list) else []
+
         return cls(
-            version=int(data.get("version", SETTINGS_VERSION)),
+            version=SETTINGS_VERSION,
+            allowed_organizations=strings("allowed_organizations"),
+            disabled_rules=strings("disabled_rules"),
+            min_school_days=days if type(days) is int and 0 <= days <= 366 else 0,
+            check_private_records=data.get("check_private_records") is True,
+            check_paste_traces=data.get("check_paste_traces") is True,
+            check_near_duplicates=data.get("check_near_duplicates") is True,
+            school_corrections={
+                k.strip(): v.strip() for k, v in (corrections if isinstance(corrections, dict) else {}).items()
+                if isinstance(k, str) and isinstance(v, str) and 0 < len(k.strip()) <= 80 and
+                0 < len(v.strip()) <= 120 and k.strip() != v.strip() and k.isprintable() and v.isprintable()
+            },
+            school_year=int(year) if year.isascii() and year.isdigit() and len(year) == 4 else 2026,
+            custom_char_limits={
+                k: v for k, v in (limits if isinstance(limits, dict) else {}).items()
+                if k in {"subj", "cc", "beh"} and type(v) is int and v > 0
+            },
+            check_missing=bool(data.get("check_missing", cls.check_missing)),
+            check_extended_duplicates=bool(data.get("check_extended_duplicates", cls.check_extended_duplicates)),
+            check_additional_rules=bool(data.get("check_additional_rules", cls.check_additional_rules)),
+            check_perspective=bool(data.get("check_perspective", cls.check_perspective)),
+            check_calendar=bool(data.get("check_calendar", cls.check_calendar)),
+            check_attendance=bool(data.get("check_attendance", cls.check_attendance)),
+            check_volunteer_records=bool(data.get("check_volunteer_records", cls.check_volunteer_records)),
+            check_club_records=bool(data.get("check_club_records", cls.check_club_records)),
+            year_end=bool(data.get("year_end", cls.year_end)),
             setup_completed=bool(data.get("setup_completed", True)),
             use_custom_dictionaries=bool(data.get("use_custom_dictionaries", False)),
             school_level=school_lv,

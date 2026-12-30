@@ -491,7 +491,7 @@ wheels = [
 
 [[package]]
 name = "saenggibu-checker"
-version = "0.2.0"
+version = "0.5.1"
 source = { editable = "." }
 dependencies = [
     { name = "kiwipiepy" },

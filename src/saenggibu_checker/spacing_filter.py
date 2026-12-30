@@ -160,7 +160,7 @@ def match_neis_system_exclusion(
                             return True, f"동아리·스포츠클럽명 자동 제외 ({orig_clean or orig})"
 
         if any(k in ctx for k in ("방과후학교스포츠클럽", "학교스포츠클럽", "스포츠클럽")):
-            if _NEIS_CLUB_NAME_RE.match(orig_clean) or (orig_clean and orig_clean in ctx.split(":")[0]):
+            if _NEIS_CLUB_NAME_RE.match(orig_clean) or (":" in ctx and orig_clean and orig_clean in ctx.split(":")[0]):
                 return True, f"스포츠클럽·동아리명 제외 ({orig_clean or orig})"
         if orig_clean and _NEIS_CLUB_NAME_RE.match(orig_clean) and (
             f"{orig_clean}(" in ctx or f"({orig_clean}" in ctx or f"[{orig_clean}" in ctx
@@ -407,9 +407,45 @@ def sanitize_obvious_spacing_suggestions(
 
 def default_selected_for_kind(kind: IssueKind, policy: SpacingPolicy) -> bool:
     """Return whether an issue kind should be checked by default under the chosen policy."""
+    if kind == IssueKind.REVIEW_SPELLING:
+        return False
     if policy == SpacingPolicy.STANDARD:
         return kind != IssueKind.REPEATED_TERM
     return kind not in (IssueKind.STRICT_SPACING, IssueKind.STYLE_ADVISORY, IssueKind.REPEATED_TERM)
+
+
+def review_hancom_suggestions(issues: list[SpellIssue]) -> None:
+    """Apply the initial review policy after matching local evidence to F8 coordinates.
+
+    Hancom also labels paraphrases as spelling errors. A literal substitution
+    is preselected only when it has independent confirmation or changes
+    whitespace alone. Do not discard the original choices in either view.
+    """
+    for item in issues:
+        if (not item.source_detector.startswith("한글 맞춤법") or item.rule_id
+                or item.action != IssueAction.PENDING or item.review_only):
+            continue
+        original, replacement = item.original_word, item.selected_replacement
+        if not replacement or "".join(original.split()) == "".join(replacement.split()):
+            continue
+        item.selected = False
+        if item.kind in (IssueKind.STYLE_ADVISORY, IssueKind.REPEATED_TERM):
+            continue
+
+        before, after = original.split(), replacement.split()
+        # Inserting a connector, a particle, or an auxiliary in an existing
+        # phrase is a grammar suggestion, not a verified transcription error.
+        phrase_edit = len(before) > 1 and (
+            len(before) != len(after)
+            or any(a != b and (a.startswith(b) or b.startswith(a)) for a, b in zip(before, after))
+        )
+        if phrase_edit or (len(before) == 1 and len(after) > 1 and len(replacement) > len(original) + 2):
+            item.kind = IssueKind.STYLE_ADVISORY
+            item.category = "한글 표현 제안"
+        else:
+            item.kind = IssueKind.REVIEW_SPELLING
+            item.category = "표기 확인"
+        item.help_text = "한글의 대치어가 원래 뜻과 문장에 맞는지 확인하세요. " + item.help_text
 
 
 def mark_document_repeated_terms(
@@ -493,6 +529,7 @@ def detect_extra_obvious_spacing_issues(
     *,
     exclude_volunteer: bool = True,
     exclude_club_names: bool = True,
+    disabled_rules: list[str] | None = None,
 ) -> list[SpellIssue]:
     """Detect EVERY continuous space (2+ spaces, tabs, full-width spaces) and space-before-punctuation
     in teacher-authored narrative text ONLY (skipping NEIS system headers, volunteer cells & club labels).
@@ -602,6 +639,8 @@ def detect_extra_obvious_spacing_issues(
 
         # 1) Space(s) before punctuation FIRST
         for m in PUNCT_BEFORE_SPACE_RE.finditer(line_text):
+            if disabled_rules and "fm-space" in disabled_rules:
+                break
             ws_s, ws_e = m.start(2), m.end(2)
             spaces = m.group(2)
             punct = m.group(3)
@@ -616,7 +655,9 @@ def detect_extra_obvious_spacing_issues(
                 handled_ws_spans.append((ws_s, ws_e))
                 continue
 
-            s_span = full_s
+            # In document scans, anchor the edit on punctuation only. Including
+            # the adjacent token would suppress the subsequent grammar pass.
+            s_span = ws_s if st_para is not None else full_s
             for cs, ce in claimed_spans:
                 if _spans_overlap(s_span, ws_s, cs, ce):
                     s_span = max(s_span, min(ws_s, ce))
@@ -637,6 +678,7 @@ def detect_extra_obvious_spacing_issues(
                 suggestions=[fixed],
                 selected_replacement=fixed,
                 category="문장부호 앞 공백",
+                rule_id="fm-space",
                 help_text="마침표·쉼표 등 문장부호 앞에 불필요한 공백이 들어갔습니다.",
                 context=line_text[ctx_s:ctx_e],
                 kind=IssueKind.OBVIOUS_SPACING,
@@ -661,6 +703,8 @@ def detect_extra_obvious_spacing_issues(
 
         # 2) EVERY remaining continuous space (2+ spaces/tabs or full-width \u3000)
         for m in CONTINUOUS_SPACE_ONLY_RE.finditer(line_text):
+            if disabled_rules and "fm-space2" in disabled_rules:
+                break
             ws_s, ws_e = m.start(), m.end()
             spaces = m.group(0)
 
@@ -683,6 +727,8 @@ def detect_extra_obvious_spacing_issues(
                 handled_ws_spans.append((ws_s, ws_e))
                 continue
 
+            if st_para is not None:
+                ls, re_end = ws_s, ws_e
             for cs, ce in claimed_spans:
                 if _spans_overlap(ls, ws_s, cs, ce):
                     ls = max(ls, min(ws_s, ce))
@@ -714,6 +760,7 @@ def detect_extra_obvious_spacing_issues(
                 suggestions=[fixed],
                 selected_replacement=fixed,
                 category=space_desc,
+                rule_id="fm-space2",
                 help_text=f"{space_desc}이 입력되었습니다. 단일 띄어쓰기로 정리하세요.",
                 context=line_text[ctx_s:ctx_e],
                 kind=IssueKind.OBVIOUS_SPACING,

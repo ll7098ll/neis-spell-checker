@@ -5,9 +5,9 @@ Enables:
    so `NoComHancomEngine` can launch `Hwp.exe` directly without COM.
 2. `plan_issue_apply_ops`: maps a single or page-split-boundary `SpellIssue` to exact per-segment
    operations (smart single-side Track Changes when unambiguous, or paired Highlight+Memo on both halves).
-3. `apply_issues_to_hwpx_xml`: directly injects native Hancom Track Changes (`<hp:deleteBegin>` /
+3. `apply_review_to_hwpx_xml`: directly injects native Hancom Track Changes (`<hp:deleteBegin>` /
    `<hp:insertBegin>` + `<hh:trackChange>`) or MarkPen + Memo (`<hp:markpenBegin>` + `<hp:fieldBegin type="MEMO">`)
-   into `Contents/section*.xml` and `Contents/header.xml` with 100% deterministic paragraph/offset precision.
+   into `Contents/section*.xml` and `Contents/header.xml` after validating selected spans.
 """
 
 from __future__ import annotations
@@ -15,22 +15,25 @@ from __future__ import annotations
 import copy
 import re
 import zipfile
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from lxml import etree
 
 from saenggibu_checker.models import (
     CheckOptions,
-    IssueAction,
-    IssueKind,
     LocalRuleIssue,
-    MarkMode,
     ProgressCallback,
-    RuleSeverity,
     SpellIssue,
 )
-from saenggibu_checker.whitelist import normalize_hwp_preserve_spaces, normalize_hwp_token
+from saenggibu_checker.apply_plan import (
+    ParagraphKey,
+    ParagraphPlan,
+    PlannedSegmentOp as PlannedSegmentOp,
+    ReviewPlan,
+    compile_review_plan,
+    plan_issue_apply_ops as plan_issue_apply_ops,
+)
 
 NS_HP = "http://www.hancom.co.kr/hwpml/2011/paragraph"
 NS_HH = "http://www.hancom.co.kr/hwpml/2011/head"
@@ -230,179 +233,6 @@ def build_staging_hwpx(lines: list[str], output_path: Path) -> Path:
     return output_path
 
 
-@dataclass(slots=True)
-class PlannedSegmentOp:
-    """One concrete edit operation mapped to a single original HWPX paragraph."""
-
-    issue: SpellIssue
-    section_name: str
-    para_uid: int
-    orig_para_text: str
-    orig_dup_rank: int
-    char_start: int
-    char_end: int
-    original_fragment: str
-    replacement_fragment: str
-    use_track: bool
-    memo_text: str = ""
-    location: str = ""
-
-
-def _build_memo_body(issue: SpellIssue, side_note: str = "") -> str:
-    has_repl = bool(issue.selected_replacement)
-    orig_disp = issue.display_original or issue.original_word
-    if has_repl:
-        repl_label = "공백 1칸" if issue.selected_replacement == " " else issue.selected_replacement
-        header = "[페이지 연결 오탈자]" if issue.is_stitched_boundary else "[오탈자 점검]"
-        body = f"{header} '{orig_disp}' → '{repl_label}'\n유형: {issue.category or issue.kind.value}"
-        if side_note:
-            body += f"\n연결 안내: {side_note}"
-        if issue.help_text:
-            body += f"\n도움말: {issue.help_text[:180]}"
-        return body
-    header = "[페이지 연결 오탈자 의심 · 대치어 없음]" if issue.is_stitched_boundary else "[오탈자 의심 · 대치어 없음]"
-    body = (
-        f"{header}\n원문: '{orig_disp}'\n"
-        f"유형: {issue.category or '맞춤법 오류'}\n"
-        "안내: 대치어가 제시되지 않은 오류입니다. 직접 확인 후 수정하세요."
-    )
-    if side_note:
-        body += f"\n연결 안내: {side_note}"
-    return body
-
-
-def plan_issue_apply_ops(issue: SpellIssue, mark_mode: MarkMode) -> list[PlannedSegmentOp]:
-    """Translate a reviewed `SpellIssue` into 1..N exact original-paragraph edit operations.
-
-    For boundary-straddling issues (e.g. `풀│엇다` -> `풀었다`):
-    - If `HYBRID` and ONLY one fragment mutated (e.g. prefix `'풀'` unchanged -> `'엇다'->'었다'`,
-      or suffix `'춤법'` unchanged -> `'맟'->'맞'`), emit a SINGLE native Track Change on the mutated side!
-    - If BOTH fragments mutated across the boundary (e.g. `'되│었' -> '됐'`) or `HIGHLIGHT_MEMO` / no replacement,
-      emit paired Highlight+Memo ops on BOTH fragments with cross-referenced memos!
-    """
-    has_repl = bool(issue.selected_replacement)
-    want_track = mark_mode == MarkMode.HYBRID and has_repl
-
-    targets = issue.segment_targets or []
-
-    # Case 1: Single-segment or non-stitched issue
-    if len(targets) <= 1:
-        if targets:
-            t0 = targets[0]
-            return [
-                PlannedSegmentOp(
-                    issue=issue,
-                    section_name=str(t0.get("section_name", issue.section_name)),
-                    para_uid=int(t0.get("para_uid", issue.para_uid)),
-                    orig_para_text=str(t0.get("orig_para_text", issue.staged_para_text)),
-                    orig_dup_rank=int(t0.get("orig_dup_rank", issue.staged_para_dup_rank)),
-                    char_start=int(t0.get("char_start", issue.char_start)),
-                    char_end=int(t0.get("char_end", issue.char_end)),
-                    original_fragment=str(t0.get("fragment_text", issue.original_word)),
-                    replacement_fragment=issue.selected_replacement,
-                    use_track=want_track,
-                    memo_text="" if want_track else _build_memo_body(issue),
-                    location=str(t0.get("location", issue.student_hint)),
-                )
-            ]
-        return [
-            PlannedSegmentOp(
-                issue=issue,
-                section_name=issue.section_name,
-                para_uid=issue.para_uid,
-                orig_para_text=issue.staged_para_text,
-                orig_dup_rank=issue.staged_para_dup_rank,
-                char_start=issue.char_start,
-                char_end=issue.char_end,
-                original_fragment=issue.original_word,
-                replacement_fragment=issue.selected_replacement,
-                use_track=want_track,
-                memo_text="" if want_track else _build_memo_body(issue),
-                location=issue.student_hint,
-            )
-        ]
-
-    # Case 2: Straddles a page-split boundary (2+ segments)
-    if want_track and len(targets) == 2:
-        t_left, t_right = targets[0], targets[1]
-        left_frag = str(t_left.get("fragment_text", ""))
-        right_frag = str(t_right.get("fragment_text", ""))
-        repl = issue.selected_replacement
-        glue = str(t_left.get("glue_after", ""))
-
-        # Check if ONLY right fragment changed (left_frag + glue preserved verbatim at start of repl)
-        left_prefix = left_frag + glue
-        if left_prefix and repl.startswith(left_prefix):
-            new_right = repl[len(left_prefix):]
-            if new_right and new_right != right_frag:
-                return [
-                    PlannedSegmentOp(
-                        issue=issue,
-                        section_name=str(t_right.get("section_name", "")),
-                        para_uid=int(t_right.get("para_uid", -1)),
-                        orig_para_text=str(t_right.get("orig_para_text", "")),
-                        orig_dup_rank=int(t_right.get("orig_dup_rank", 0)),
-                        char_start=int(t_right.get("char_start", -1)),
-                        char_end=int(t_right.get("char_end", -1)),
-                        original_fragment=right_frag,
-                        replacement_fragment=new_right,
-                        use_track=True,
-                        location=str(t_right.get("location", issue.student_hint)),
-                    )
-                ]
-
-        # Check if ONLY left fragment changed (glue + right_frag preserved verbatim at end of repl)
-        right_suffix = glue + right_frag
-        if right_suffix and repl.endswith(right_suffix):
-            new_left = repl[: len(repl) - len(right_suffix)]
-            if new_left and new_left != left_frag:
-                return [
-                    PlannedSegmentOp(
-                        issue=issue,
-                        section_name=str(t_left.get("section_name", "")),
-                        para_uid=int(t_left.get("para_uid", -1)),
-                        orig_para_text=str(t_left.get("orig_para_text", "")),
-                        orig_dup_rank=int(t_left.get("orig_dup_rank", 0)),
-                        char_start=int(t_left.get("char_start", -1)),
-                        char_end=int(t_left.get("char_end", -1)),
-                        original_fragment=left_frag,
-                        replacement_fragment=new_left,
-                        use_track=True,
-                        location=str(t_left.get("location", issue.student_hint)),
-                    )
-                ]
-
-    # Fallback (both fragments changed OR HIGHLIGHT_MEMO OR no replacement): Highlight+Memo on EVERY fragment!
-    ops: list[PlannedSegmentOp] = []
-    for idx_t, t in enumerate(targets):
-        frag = str(t.get("fragment_text", ""))
-        if not frag:
-            continue
-        if idx_t == 0:
-            note = "다음 페이지 시작 조각과 이어져 검출됨"
-        elif idx_t == len(targets) - 1:
-            note = "이전 페이지 끝 조각과 이어져 검출됨"
-        else:
-            note = "이전·다음 페이지 조각과 이어져 검출됨"
-        ops.append(
-            PlannedSegmentOp(
-                issue=issue,
-                section_name=str(t.get("section_name", "")),
-                para_uid=int(t.get("para_uid", -1)),
-                orig_para_text=str(t.get("orig_para_text", "")),
-                orig_dup_rank=int(t.get("orig_dup_rank", 0)),
-                char_start=int(t.get("char_start", -1)),
-                char_end=int(t.get("char_end", -1)),
-                original_fragment=frag,
-                replacement_fragment="",
-                use_track=False,
-                memo_text=_build_memo_body(issue, side_note=note),
-                location=str(t.get("location", issue.student_hint)),
-            )
-        )
-    return ops
-
-
 def _localname(el: etree._Element) -> str:
     tag = el.tag
     if not isinstance(tag, str):
@@ -575,38 +405,6 @@ def _collect_text_pieces(p_el: etree._Element) -> list[dict]:
     return pieces
 
 
-def _locate_span_in_raw_para(
-    raw_text: str,
-    target_word: str,
-    hint_start: int,
-    already_used_spans: list[tuple[int, int]],
-) -> tuple[int, int] | None:
-    """Find exact [start, end) of `target_word` inside `raw_text`, respecting `hint_start` and non-overlap."""
-    if not raw_text or not target_word:
-        return None
-    matches = [m.start() for m in re.finditer(re.escape(target_word), raw_text)]
-    if not matches:
-        # Try normalized whitespace comparison if exact raw match didn't hit
-        norm_target = normalize_hwp_preserve_spaces(target_word)
-        if norm_target and norm_target != target_word:
-            matches = [m.start() for m in re.finditer(re.escape(norm_target), raw_text)]
-            target_word = norm_target
-    if not matches:
-        return None
-
-    def _overlaps(s: int, e: int) -> bool:
-        return any(s < ue and e > us for us, ue in already_used_spans)
-
-    free = [s for s in matches if not _overlaps(s, s + len(target_word))]
-    if not free:
-        return None
-    if hint_start >= 0:
-        best_s = min(free, key=lambda s: abs(s - hint_start))
-    else:
-        best_s = free[0]
-    return best_s, best_s + len(target_word)
-
-
 def _insert_inline_nodes_at_piece_slice(
     piece: dict,
     rel_start: int,
@@ -639,149 +437,6 @@ def _insert_inline_nodes_at_piece_slice(
             idx += 1
         if new_nodes:
             new_nodes[-1].tail = (new_nodes[-1].tail or "") + after_text
-
-
-def _apply_single_xml_edit(
-    p_el: etree._Element,
-    span_start: int,
-    span_end: int,
-    orig_word: str,
-    replacement: str,
-    use_track: bool,
-    memo_text: str,
-    tcs_el: etree._Element | None,
-    author_id: int,
-    id_counter: list[int],
-    memo_pr_id: str,
-    iso_now: str,
-    markpen_color: str = "#FFFF00",
-) -> bool:
-    """Inject TrackChange or MarkPen(+Memo) directly into `<hp:p>` at `[span_start, span_end)`."""
-    pieces = _collect_text_pieces(p_el)
-    if not pieces:
-        return False
-
-    # Find overlapping text pieces (most edits lie inside a single `<hp:t>` piece)
-    overlapping = [pc for pc in pieces if pc["start"] < span_end and pc["end"] > span_start and pc["kind"] != "virtual_space"]
-    if not overlapping:
-        return False
-
-    # Single-piece fast path (99%+ of school record text edits)
-    if len(overlapping) == 1:
-        pc = overlapping[0]
-        rel_s = max(0, span_start - pc["start"])
-        rel_e = min(len(pc["text"]), span_end - pc["start"])
-        matched_slice = pc["text"][rel_s:rel_e]
-        after_txt = pc["text"][rel_e:]
-
-        if use_track and tcs_el is not None:
-            tc_del_id = id_counter[0]
-            id_counter[0] += 1
-            tc_ins_id = id_counter[0]
-            id_counter[0] += 1
-            mark_del_id = id_counter[1]
-            id_counter[1] += 1
-            mark_ins_id = id_counter[1]
-            id_counter[1] += 1
-
-            etree.SubElement(
-                tcs_el,
-                f"{{{NS_HH}}}trackChange",
-                id=str(tc_del_id),
-                type="Delete",
-                date=iso_now,
-                authorID=str(author_id),
-                hide="0",
-            )
-            etree.SubElement(
-                tcs_el,
-                f"{{{NS_HH}}}trackChange",
-                id=str(tc_ins_id),
-                type="Insert",
-                date=iso_now,
-                authorID=str(author_id),
-                hide="0",
-            )
-            tcs_el.set("itemCnt", str(len(tcs_el)))
-
-            del_b = etree.Element(f"{{{NS_HP}}}deleteBegin", Id=str(mark_del_id), TcId=str(tc_del_id), paraend="0")
-            del_b.tail = matched_slice
-            del_e = etree.Element(f"{{{NS_HP}}}deleteEnd", Id=str(mark_del_id), TcId=str(tc_del_id), paraend="0")
-            ins_b = etree.Element(f"{{{NS_HP}}}insertBegin", Id=str(mark_ins_id), TcId=str(tc_ins_id), paraend="0")
-            ins_b.tail = _sanitize_xml_text(replacement)
-            ins_e = etree.Element(f"{{{NS_HP}}}insertEnd", Id=str(mark_ins_id), TcId=str(tc_ins_id), paraend="0")
-
-            _insert_inline_nodes_at_piece_slice(pc, rel_s, rel_e, [del_b, del_e, ins_b, ins_e], after_txt)
-            return True
-
-        # Highlight (MarkPen) + optional Memo
-        mp_b = etree.Element(f"{{{NS_HP}}}markpenBegin", color=markpen_color)
-        mp_b.tail = matched_slice
-        mp_e = etree.Element(f"{{{NS_HP}}}markpenEnd")
-        _insert_inline_nodes_at_piece_slice(pc, rel_s, rel_e, [mp_b, mp_e], after_txt)
-
-        if memo_text:
-            _append_memo_after_run(p_el, pc["run"], memo_text, id_counter, memo_pr_id, iso_now)
-        return True
-
-    # Multi-piece span (word split across two adjacent `<hp:run>` elements in XML)
-    first_pc = overlapping[0]
-    last_pc = overlapping[-1]
-    if use_track and tcs_el is not None:
-        # Collapse matched multi-run text into first piece's position and delete remainder from trailing pieces
-        full_matched = "".join(
-            pc["text"][max(0, span_start - pc["start"]): min(len(pc["text"]), span_end - pc["start"])]
-            for pc in overlapping
-        )
-        # Trim trailing pieces first (reverse order so indices stay valid)
-        for pc in reversed(overlapping[1:]):
-            r_s = max(0, span_start - pc["start"])
-            r_e = min(len(pc["text"]), span_end - pc["start"])
-            remaining = pc["text"][:r_s] + pc["text"][r_e:]
-            if pc["kind"] == "text":
-                pc["t"].text = remaining
-            else:
-                pc["node"].tail = remaining
-
-        rel_s0 = max(0, span_start - first_pc["start"])
-        rel_e0 = min(len(first_pc["text"]), span_end - first_pc["start"])
-        after0 = first_pc["text"][rel_e0:]
-
-        tc_del_id = id_counter[0]
-        id_counter[0] += 1
-        tc_ins_id = id_counter[0]
-        id_counter[0] += 1
-        mark_del_id = id_counter[1]
-        id_counter[1] += 1
-        mark_ins_id = id_counter[1]
-        id_counter[1] += 1
-
-        etree.SubElement(tcs_el, f"{{{NS_HH}}}trackChange", id=str(tc_del_id), type="Delete", date=iso_now, authorID=str(author_id), hide="0")
-        etree.SubElement(tcs_el, f"{{{NS_HH}}}trackChange", id=str(tc_ins_id), type="Insert", date=iso_now, authorID=str(author_id), hide="0")
-        tcs_el.set("itemCnt", str(len(tcs_el)))
-
-        del_b = etree.Element(f"{{{NS_HP}}}deleteBegin", Id=str(mark_del_id), TcId=str(tc_del_id), paraend="0")
-        del_b.tail = full_matched
-        del_e = etree.Element(f"{{{NS_HP}}}deleteEnd", Id=str(mark_del_id), TcId=str(tc_del_id), paraend="0")
-        ins_b = etree.Element(f"{{{NS_HP}}}insertBegin", Id=str(mark_ins_id), TcId=str(tc_ins_id), paraend="0")
-        ins_b.tail = _sanitize_xml_text(replacement)
-        ins_e = etree.Element(f"{{{NS_HP}}}insertEnd", Id=str(mark_ins_id), TcId=str(tc_ins_id), paraend="0")
-        _insert_inline_nodes_at_piece_slice(first_pc, rel_s0, rel_e0, [del_b, del_e, ins_b, ins_e], after0)
-        return True
-
-    # Multi-piece Highlight + Memo: highlight each overlapping slice
-    for pc in reversed(overlapping):
-        r_s = max(0, span_start - pc["start"])
-        r_e = min(len(pc["text"]), span_end - pc["start"])
-        sl = pc["text"][r_s:r_e]
-        after = pc["text"][r_e:]
-        mp_b = etree.Element(f"{{{NS_HP}}}markpenBegin", color=markpen_color)
-        mp_b.tail = sl
-        mp_e = etree.Element(f"{{{NS_HP}}}markpenEnd")
-        _insert_inline_nodes_at_piece_slice(pc, r_s, r_e, [mp_b, mp_e], after)
-    if memo_text:
-        _append_memo_after_run(p_el, last_pc["run"], memo_text, id_counter, memo_pr_id, iso_now)
-    return True
 
 
 def _append_memo_after_run(
@@ -914,189 +569,333 @@ def _raw_para_text(p_el: etree._Element) -> str:
     return "".join(pc["text"] for pc in _collect_text_pieces(p_el))
 
 
+def _piece_slices(p: etree._Element, start: int, end: int):
+    """Return active text slots in document order. Leave layout controls intact."""
+    for piece in _collect_text_pieces(p):
+        if piece["kind"] == "virtual_space":
+            continue
+        a = max(start, piece["start"])
+        b = min(end, piece["end"])
+        if a < b:
+            yield piece, a - piece["start"], b - piece["start"]
+
+
+def _write_correction(
+    p: etree._Element,
+    op: PlannedSegmentOp,
+    changes: etree._Element,
+    author_id: int,
+    counters: list[int],
+    timestamp: str,
+) -> None:
+    """Keep each run's original text and character styling in its own deletion."""
+    def revision(kind: str, text: str) -> list[etree._Element]:
+        change_id, mark_id = str(counters[0]), str(counters[1])
+        counters[0] += 1
+        counters[1] += 1
+        etree.SubElement(
+            changes, f"{{{NS_HH}}}trackChange", id=change_id, type=kind.title(),
+            date=timestamp, authorID=str(author_id), hide="0",
+        )
+        attrs = {"Id": mark_id, "TcId": change_id, "paraend": "0"}
+        begin = etree.Element(f"{{{NS_HP}}}{kind}Begin", **attrs)
+        begin.tail = text
+        return [begin, etree.Element(f"{{{NS_HP}}}{kind}End", **attrs)]
+
+    pieces = list(_piece_slices(p, op.char_start, op.char_end))
+    if "".join(piece["text"][a:b] for piece, a, b in pieces) != op.original_fragment:
+        raise RuntimeError("적용 중 원본 교정 범위가 바뀌었습니다.")
+    # Preserve style boundaries where possible. Any extra characters belong to
+    # the final run. No original text, tab or line break is moved between runs.
+    replacement = op.replacement_fragment
+    for i, (piece, a, b) in enumerate(pieces):
+        offset = piece["start"] + a - op.char_start
+        stop = None if i == len(pieces) - 1 else offset + b - a
+        inserted = replacement[offset:stop]
+        nodes = revision("delete", piece["text"][a:b])
+        if inserted:
+            nodes.extend(revision("insert", inserted))
+        _insert_inline_nodes_at_piece_slice(piece, a, b, nodes, piece["text"][b:])
+
+
+def _write_annotations(
+    p: etree._Element,
+    para: ParagraphPlan,
+    counters: list[int],
+    memo_pr: str,
+    timestamp: str,
+) -> None:
+    # Split all overlapping ranges into disjoint spans, with one color per
+    # segment and a separate memo for every selected issue on this paragraph.
+    for start, end, color in reversed(para.highlights()):
+        # Wrapping an insertion may move insertEnd.tail onto a new pen marker.
+        # Finish that tail first so no saved slot can later write it twice.
+        for pc, a, b in reversed(list(_piece_slices(p, start, end))):
+            begin = etree.Element(f"{{{NS_HP}}}markpenBegin", color=color)
+            finish = etree.Element(f"{{{NS_HP}}}markpenEnd")
+            if pc["kind"] == "tail" and _localname(pc["node"]) == "insertBegin":
+                # Keep the insertion's literal text attached to insertBegin.
+                # All ranges touching part of a replacement cover it in full.
+                ins = pc["node"]
+                end_ins = ins.getnext()
+                if a != 0 or b != len(pc["text"]) or end_ins is None or _localname(end_ins) != "insertEnd":
+                    raise RuntimeError("변경 추적 범위와 형광펜 위치가 일치하지 않습니다.")
+                finish.tail, end_ins.tail = end_ins.tail, None
+                ins.addprevious(begin)
+                end_ins.addnext(finish)
+                continue
+            begin.tail = pc["text"][a:b]
+            _insert_inline_nodes_at_piece_slice(pc, a, b, [begin, finish], pc["text"][b:])
+    for op in para.annotations:
+        start, end = para.map_annotation(op)
+        anchors = list(_piece_slices(p, start, end))
+        if not anchors:
+            raise RuntimeError("검토 메모의 원문 위치를 확인하지 못했습니다.")
+        _append_memo_after_run(p, anchors[-1][0]["run"], op.memo_text, counters, memo_pr, timestamp)
+
+
+def _render_plan(
+    plan: ReviewPlan,
+    header: etree._Element,
+    sections: dict[str, etree._Element],
+    paragraphs: dict[ParagraphKey, etree._Element],
+    progress_cb: ProgressCallback | None,
+) -> None:
+    changes = None
+    author, first_change = 1, 1
+    if any(para.corrections for para in plan.paragraphs.values()):
+        changes, author, first_change = _ensure_header_track_change_setup(header)
+    memo_pr = "1"
+    if any(para.annotations for para in plan.paragraphs.values()):
+        memo_pr = _ensure_header_memo_property(header)
+    counters = [first_change, *_scan_max_inline_ids(sections)]
+    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    total = len(plan.paragraphs)
+    for n, (key, para) in enumerate(plan.paragraphs.items(), 1):
+        p = paragraphs[key]
+        if changes is not None:
+            for op in reversed(para.corrections):
+                _write_correction(p, op, changes, author, counters, timestamp)
+        if para.annotations:
+            _write_annotations(p, para, counters, memo_pr, timestamp)
+        if progress_cb:
+            progress_cb(20 + 65 * n // total, f"선택한 문단에 교정과 메모를 반영하고 있습니다 ({n}/{total}).")
+    if changes is not None:
+        changes.set("itemCnt", str(len(changes)))
+
+
+def _read_view(p: etree._Element, *, accept: bool, pens: dict[int, str] | None = None) -> str:
+    """Read a saved revision view independently of the editor's slot mapping."""
+    skip = "delete" if accept else "insert"
+    hidden = False
+    parts: list[str] = []
+    colors: list[str] = []
+    pos = 0
+
+    def append(text: str) -> None:
+        nonlocal pos
+        parts.append(text)
+        if pens is not None and colors:
+            pens.update(dict.fromkeys(range(pos, pos + len(text)), colors[-1]))
+        pos += len(text)
+
+    for t in p.findall("./{*}run/{*}t"):
+        if t.text and not hidden:
+            append(t.text)
+        for el in t:
+            name = _localname(el)
+            if name == skip + "Begin":
+                hidden = True
+            elif name == skip + "End":
+                hidden = False
+            elif name == "markpenBegin":
+                colors.append(el.get("color", ""))
+            elif name == "markpenEnd" and colors:
+                colors.pop()
+            elif not hidden and name in ("lineBreak", "tab"):
+                append("\n" if name == "lineBreak" else "\t")
+            if el.tail and not hidden:
+                append(el.tail)
+    return "".join(parts)
+
+
+def _count_memos(p: etree._Element) -> int:
+    return len(p.findall("./{*}run/{*}ctrl/{*}fieldBegin[@type='MEMO']"))
+
+
+def _verify_references(
+    p: etree._Element,
+    changes: set[tuple[str, str]],
+    shapes: set[str],
+    seen: set[str],
+) -> None:
+    """Validate inline references against the serialized header and paired tags."""
+    for t in p.findall("./{*}run/{*}t"):
+        for el in t:
+            name = _localname(el)
+            if name not in ("deleteBegin", "insertBegin"):
+                continue
+            kind = name.removesuffix("Begin")
+            close = el.getnext()
+            mark = el.get("Id", "")
+            if (
+                not mark or mark in seen
+                or (el.get("TcId", ""), kind.title()) not in changes
+                or close is None or _localname(close) != kind + "End"
+                or (close.get("Id"), close.get("TcId")) != (mark, el.get("TcId"))
+            ):
+                raise RuntimeError("변경 추적의 시작·끝 표시 또는 헤더 참조가 유효하지 않습니다.")
+            seen.add(mark)
+    for run in p.findall("./{*}run"):
+        for memo in run.findall("./{*}ctrl/{*}fieldBegin[@type='MEMO']"):
+            # Other programs may store existing comment fields across runs.
+            author = memo.findtext("./{*}parameters/{*}stringParam[@name='Author']")
+            if author != "오탈자점검기":
+                continue
+            shape = memo.findtext("./{*}parameters/{*}integerParam[@name='MemoShapeID']")
+            end = run.find("./{*}ctrl/{*}fieldEnd")
+            if (shape not in shapes or end is None or end.get("beginIDRef") != memo.get("id")
+                    or end.get("fieldid") != memo.get("fieldid")):
+                raise RuntimeError("메모의 시작·끝 표시 또는 헤더 참조가 유효하지 않습니다.")
+
+
+def _verify_saved_review(
+    path: Path,
+    plan: ReviewPlan,
+    before: dict[ParagraphKey, tuple[str, str, int]],
+) -> None:
+    """An accepted copy must match the plan. Rejecting must restore the source."""
+    checked = 0
+    with zipfile.ZipFile(path, "r") as archive:
+        header = etree.fromstring(archive.read("Contents/header.xml"))
+        authors = {e.get("id", "") for e in header.iter(f"{{{NS_HH}}}trackChangeAuthor")}
+        changes = {
+            (e.get("id", ""), e.get("type", "")) for e in header.iter(f"{{{NS_HH}}}trackChange")
+            if e.get("authorID") in authors
+        }
+        shapes = {e.get("id", "") for e in header.iter(f"{{{NS_HH}}}memoPr")}
+        seen: set[str] = set()
+        for sn in archive.namelist():
+            if not re.fullmatch(r"Contents/section\d+\.xml", sn, re.IGNORECASE):
+                continue
+            root = etree.fromstring(archive.read(sn))
+            for uid, p in enumerate(iter_document_paragraphs(root)):
+                checked += 1
+                key = (sn, uid)
+                accepted, rejected, memo_count = before[key]
+                pp = plan.paragraphs.get(key)
+                if pp is not None:
+                    _verify_references(p, changes, shapes, seen)
+                    accepted = pp.accepted_text(accepted)
+                    memo_count += len(pp.annotations)
+                pens: dict[int, str] = {}
+                if _read_view(p, accept=True, pens=pens) != accepted or _read_view(p, accept=False) != rejected:
+                    raise RuntimeError("결과 문서의 변경 수락·거부 검증에 실패했습니다.")
+                if pp is not None:
+                    for a, b, color in pp.highlights():
+                        if any(accepted[i] not in "\t\n" and pens.get(i) != color for i in range(a, b)):
+                            raise RuntimeError("형광펜 표시 위치가 검토 계획과 다릅니다.")
+                if _count_memos(p) != memo_count:
+                    raise RuntimeError("결과 문서의 메모 수가 검토 계획과 다릅니다.")
+        if checked != len(before):
+            raise RuntimeError("결과 문서의 문단 수가 원본과 다릅니다.")
+
+
+def _save_review(
+    working_hwpx: Path,
+    changed: dict[str, etree._Element],
+    plan: ReviewPlan,
+    before: dict[ParagraphKey, tuple[str, str, int]],
+) -> None:
+    with NamedTemporaryFile(dir=working_hwpx.parent, suffix=".hwpx.tmp", delete=False) as tmp:
+        candidate = Path(tmp.name)
+    try:
+        with zipfile.ZipFile(working_hwpx, "r") as source, zipfile.ZipFile(candidate, "w") as out:
+            for original in source.infolist():
+                info = copy.copy(original)
+                if info.filename in changed:
+                    data = etree.tostring(
+                        changed[info.filename], xml_declaration=True, encoding="UTF-8", standalone=True,
+                    )
+                else:
+                    data = source.read(original)
+                if info.filename == "mimetype":
+                    info.compress_type = zipfile.ZIP_STORED
+                out.writestr(info, data)
+        _verify_saved_review(candidate, plan, before)
+        candidate.replace(working_hwpx)
+    finally:
+        candidate.unlink(missing_ok=True)
+
+
+def apply_review_to_hwpx_xml(
+    working_hwpx: Path,
+    issues: list[SpellIssue],
+    rule_issues: list[LocalRuleIssue],
+    options: CheckOptions,
+    progress_cb: ProgressCallback | None = None,
+    *,
+    _legacy: bool = False,
+) -> list[str]:
+    """Validate spell and rule targets together against the unmodified copy."""
+    if progress_cb:
+        progress_cb(15, "원문 문단과 선택한 표시 위치를 대조하고 있습니다.")
+    with zipfile.ZipFile(working_hwpx, "r") as archive:
+        names = archive.namelist()
+        if len(names) != len(set(names)):
+            raise RuntimeError("중복된 HWPX 구성 요소가 있어 결과 파일을 작성할 수 없습니다.")
+        if "Contents/header.xml" not in names:
+            raise RuntimeError("유효한 HWPX 파일이 아닙니다 (header.xml 누락).")
+        header = etree.fromstring(archive.read("Contents/header.xml"))
+        sections = {
+            sn: etree.fromstring(archive.read(sn)) for sn in names
+            if re.fullmatch(r"Contents/section\d+\.xml", sn, re.IGNORECASE)
+        }
+    if not sections:
+        raise RuntimeError("HWPX 본문 구역을 찾을 수 없습니다.")
+    paragraphs = {
+        (sn, uid): p for sn, root in sections.items() for uid, p in enumerate(iter_document_paragraphs(root))
+    }
+    originals: dict[ParagraphKey, str] = {}
+    protected: set[ParagraphKey] = set()
+    breaks: dict[ParagraphKey, set[int]] = {}
+    before: dict[ParagraphKey, tuple[str, str, int]] = {}
+    for key, p in paragraphs.items():
+        pieces = _collect_text_pieces(p)
+        originals[key] = "".join(pc["text"] for pc in pieces)
+        breaks[key] = {pc["start"] for pc in pieces if pc["kind"] == "virtual_space"}
+        if any(_localname(el) in ("insertBegin", "deleteBegin", "insertEnd", "deleteEnd")
+               for el in p.findall("./{*}run/{*}t/*")):
+            protected.add(key)
+        before[key] = _read_view(p, accept=True), _read_view(p, accept=False), _count_memos(p)
+
+    plan = compile_review_plan(
+        originals, issues, rule_issues, options, protected=protected, breaks=breaks, legacy=_legacy,
+    )
+    if not plan.paragraphs:
+        return plan.warnings
+    try:
+        _render_plan(plan, header, sections, paragraphs, progress_cb)
+        if progress_cb:
+            progress_cb(89, "저장 후 변경을 수락하거나 거부했을 때의 본문을 검증하고 있습니다.")
+        changed = {"Contents/header.xml": header}
+        changed.update({sn: sections[sn] for sn, uid in plan.paragraphs})
+        _save_review(working_hwpx, changed, plan, before)
+    except BaseException:
+        plan.finish(saved=False)
+        raise
+    plan.finish(saved=True)
+    return plan.warnings
+
+
 def apply_issues_to_hwpx_xml(
     working_hwpx: Path,
     issues: list[SpellIssue],
     options: CheckOptions,
     progress_cb: ProgressCallback | None = None,
 ) -> list[str]:
-    """Apply ONLY teacher-checked issues directly into an HWPX archive via pure OWPML XML editing.
-
-    Works on ALL PCs regardless of Hancom version or COM registration!
-    """
-    warnings: list[str] = []
-
-    def emit(pct: int, msg: str) -> None:
-        if progress_cb:
-            progress_cb(pct, msg)
-
-    emit(15, "HWPX 문서 구조(XML) 로드 중...")
-    with zipfile.ZipFile(working_hwpx, "r") as zf:
-        zip_entries: list[tuple[zipfile.ZipInfo, bytes]] = [
-            (info, zf.read(info.filename)) for info in zf.infolist()
-        ]
-
-    entry_map: dict[str, bytes] = {info.filename: data for info, data in zip_entries}
-    if "Contents/header.xml" not in entry_map:
-        raise RuntimeError(f"유효한 HWPX 파일이 아닙니다 (header.xml 누락): {working_hwpx}")
-
-    hdr_root = etree.fromstring(entry_map["Contents/header.xml"])
-    section_names = sorted(
-        n for n in entry_map if re.match(r"^Contents/section\d+\.xml$", n, re.IGNORECASE)
-    )
-    sec_roots: dict[str, etree._Element] = {
-        n: etree.fromstring(entry_map[n]) for n in section_names
-    }
-    sec_paras: dict[str, list[etree._Element]] = {
-        n: _index_section_paragraphs(root) for n, root in sec_roots.items()
-    }
-
-    # Build text -> [(section_name, para_uid)] index for fallback resolution when para_uid is unset
-    para_text_index: dict[str, list[tuple[str, int]]] = {}
-    for sn, plist in sec_paras.items():
-        for uid, p_el in enumerate(plist):
-            norm = normalize_hwp_token(_raw_para_text(p_el))
-            if norm:
-                para_text_index.setdefault(norm, []).append((sn, uid))
-
-    # Classify checked vs skipped & expand to concrete segment operations (reset stale actions on re-apply!)
-    selected_issues: list[SpellIssue] = []
-    for item in issues:
-        item.memo_attached = False
-        if item.action == IssueAction.WHITELIST_SKIPPED:
-            continue
-        item.action = IssueAction.PENDING
-        if not item.selected:
-            if item.kind in (IssueKind.STRICT_SPACING, IssueKind.STYLE_ADVISORY, IssueKind.REPEATED_TERM):
-                item.action = IssueAction.SPACING_RELAXED_SKIPPED
-            else:
-                item.action = IssueAction.USER_SKIPPED
-            continue
-        selected_issues.append(item)
-
-    all_ops: list[PlannedSegmentOp] = []
-    for item in selected_issues:
-        all_ops.extend(plan_issue_apply_ops(item, options.mark_mode))
-
-    # Resolve concrete (section_name, para_uid) for every op BEFORE mutating XML
-    resolved_ops: list[tuple[str, int, PlannedSegmentOp]] = []
-    for op in all_ops:
-        sn = op.section_name
-        uid = op.para_uid
-        if sn in sec_paras and 0 <= uid < len(sec_paras[sn]):
-            resolved_ops.append((sn, uid, op))
-            continue
-        # Fallback by exact normalized paragraph text + dup_rank
-        clean_p = normalize_hwp_token(op.orig_para_text)
-        cands = para_text_index.get(clean_p, [])
-        if cands:
-            pick = cands[op.orig_dup_rank] if op.orig_dup_rank < len(cands) else cands[-1]
-            resolved_ops.append((pick[0], pick[1], op))
-            continue
-        # Last-resort substring search across sections
-        found_target: tuple[str, int] | None = None
-        needle = op.original_fragment
-        for s_name, plist in sec_paras.items():
-            for p_u, p_el in enumerate(plist):
-                if needle and needle in _raw_para_text(p_el):
-                    found_target = (s_name, p_u)
-                    break
-            if found_target is not None:
-                break
-        if found_target is not None:
-            resolved_ops.append((found_target[0], found_target[1], op))
-        else:
-            warnings.append(f"위치 매칭 실패 (리포트에 기록됨): '{op.original_fragment}'")
-            op.issue.action = IssueAction.REPORT_ONLY
-
-    # Sort descending by char_start inside each (section_name, para_uid) so right-to-left XML edits never shift earlier offsets!
-    resolved_ops.sort(
-        key=lambda tup: (tup[0], tup[1], -(tup[2].char_start if tup[2].char_start >= 0 else 0), tup[2].issue.index)
-    )
-
-    any_track = any(op.use_track for _, _, op in resolved_ops)
-    any_memo = any((not op.use_track) and bool(op.memo_text) for _, _, op in resolved_ops)
-    tcs_el = None
-    author_id = 1
-    next_tc_id = 1
-    if any_track:
-        tcs_el, author_id, next_tc_id = _ensure_header_track_change_setup(hdr_root)
-    memo_pr_id = _ensure_header_memo_property(hdr_root) if any_memo else "1"
-
-    # [next_tc_id, next_inline_mark_id, next_field_id] — scanned from existing XML so IDs never collide!
-    next_mark_id, next_field_id = _scan_max_inline_ids(sec_roots)
-    id_counter = [next_tc_id, next_mark_id, next_field_id]
-    iso_now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    applied_spans_by_para: dict[tuple[str, int], list[tuple[int, int]]] = {}
-    issue_outcome: dict[int, list[IssueAction]] = {}
-
-    total = len(resolved_ops)
-    for idx, (sn, uid, op) in enumerate(resolved_ops, start=1):
-        emit(20 + int(70 * idx / max(1, total)), f"XML 수정 반영 중 ({idx}/{total}): '{op.original_fragment}'")
-        p_el = sec_paras[sn][uid]
-        raw_txt = _raw_para_text(p_el)
-        used = applied_spans_by_para.setdefault((sn, uid), [])
-
-        span = _locate_span_in_raw_para(raw_txt, op.original_fragment, op.char_start, used)
-        if span is None:
-            warnings.append(f"문단 내 오프셋 매칭 실패 (리포트에 기록됨): '{op.original_fragment}'")
-            issue_outcome.setdefault(id(op.issue), []).append(IssueAction.REPORT_ONLY)
-            continue
-
-        s_pos, e_pos = span
-        ok = _apply_single_xml_edit(
-            p_el=p_el,
-            span_start=s_pos,
-            span_end=e_pos,
-            orig_word=op.original_fragment,
-            replacement=op.replacement_fragment,
-            use_track=op.use_track,
-            memo_text=op.memo_text,
-            tcs_el=tcs_el,
-            author_id=author_id,
-            id_counter=id_counter,
-            memo_pr_id=memo_pr_id,
-            iso_now=iso_now,
-        )
-        if ok:
-            used.append((s_pos, e_pos))
-            if op.use_track:
-                issue_outcome.setdefault(id(op.issue), []).append(IssueAction.TRACK_CHANGED)
-            else:
-                op.issue.memo_attached = bool(op.memo_text)
-                issue_outcome.setdefault(id(op.issue), []).append(IssueAction.HIGHLIGHT_MEMO)
-        else:
-            warnings.append(f"XML 노드 기록 실패 (리포트에 기록됨): '{op.original_fragment}'")
-            issue_outcome.setdefault(id(op.issue), []).append(IssueAction.REPORT_ONLY)
-
-    # Finalize per-issue action cleanly
-    for item in selected_issues:
-        outcomes = issue_outcome.get(id(item), [])
-        if IssueAction.TRACK_CHANGED in outcomes:
-            item.action = IssueAction.TRACK_CHANGED
-        elif IssueAction.HIGHLIGHT_MEMO in outcomes:
-            item.action = IssueAction.HIGHLIGHT_MEMO
-        elif item.action == IssueAction.PENDING:
-            item.action = IssueAction.REPORT_ONLY
-
-    emit(93, "수정표시가 반영된 HWPX 아카이브 저장 중...")
-    updated_bytes: dict[str, bytes] = {
-        "Contents/header.xml": etree.tostring(hdr_root, xml_declaration=True, encoding="UTF-8", standalone=True)
-    }
-    for sn, root in sec_roots.items():
-        updated_bytes[sn] = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
-
-    tmp_out = working_hwpx.with_suffix(".hwpx.tmp")
-    with zipfile.ZipFile(tmp_out, "w") as zout:
-        for info, orig_data in zip_entries:
-            data = updated_bytes.get(info.filename, orig_data)
-            new_info = copy.copy(info)
-            if info.filename == "mimetype":
-                new_info.compress_type = zipfile.ZIP_STORED
-            zout.writestr(new_info, data)
-    tmp_out.replace(working_hwpx)
-    return warnings
+    """Compatibility entry point for direct spelling-only calls."""
+    return apply_review_to_hwpx_xml(working_hwpx, issues, [], options, progress_cb, _legacy=True)
 
 
 def apply_rule_issues_to_hwpx_xml(
@@ -1104,190 +903,5 @@ def apply_rule_issues_to_hwpx_xml(
     rule_issues: list[LocalRuleIssue],
     progress_cb: ProgressCallback | None = None,
 ) -> list[str]:
-    """Mark teacher-checked NEIS guideline/officer/structural issues directly into HWPX as color-coded
-    Highlight (MarkPen) + Memo WITHOUT mutating a single character of original text!
-    """
-    # Reset stale actions on re-apply so unchecked rules NEVER keep old HIGHLIGHT_MEMO status!
-    for r in rule_issues:
-        r.action = IssueAction.PENDING if (r.selected and r.matched_text) else IssueAction.USER_SKIPPED
-
-    selected_rules = [r for r in rule_issues if r.selected and r.matched_text]
-    if not selected_rules:
-        return []
-
-    warnings: list[str] = []
-
-    def emit(pct: int, msg: str) -> None:
-        if progress_cb:
-            progress_cb(pct, msg)
-
-    with zipfile.ZipFile(working_hwpx, "r") as zf:
-        zip_entries: list[tuple[zipfile.ZipInfo, bytes]] = [
-            (info, zf.read(info.filename)) for info in zf.infolist()
-        ]
-
-    entry_map: dict[str, bytes] = {info.filename: data for info, data in zip_entries}
-    if "Contents/header.xml" not in entry_map:
-        return [f"기재요령 표시 생략: 유효한 HWPX 헤더가 없습니다 ({working_hwpx.name})."]
-
-    hdr_root = etree.fromstring(entry_map["Contents/header.xml"])
-    section_names = sorted(
-        n for n in entry_map if re.match(r"^Contents/section\d+\.xml$", n, re.IGNORECASE)
-    )
-    sec_roots: dict[str, etree._Element] = {
-        n: etree.fromstring(entry_map[n]) for n in section_names
-    }
-    sec_paras: dict[str, list[etree._Element]] = {
-        n: _index_section_paragraphs(root) for n, root in sec_roots.items()
-    }
-
-    # Build text -> [(section_name, para_uid)] fallback index
-    para_text_index: dict[str, list[tuple[str, int]]] = {}
-    for sn, plist in sec_paras.items():
-        for uid, p_el in enumerate(plist):
-            norm = normalize_hwp_token(_raw_para_text(p_el))
-            if norm:
-                para_text_index.setdefault(norm, []).append((sn, uid))
-
-    # Avoid field ID collisions with existing memos/track-changes in section XMLs
-    next_mark_id, next_field_id = _scan_max_inline_ids(sec_roots)
-    memo_pr_id = _ensure_header_memo_property(hdr_root)
-    id_counter = [1, max(5000, next_mark_id), max(300000, next_field_id)]
-    iso_now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    def _resolve_one_target(
-        sn: str,
-        uid: int,
-        orig_para_text: str,
-        orig_dup_rank: int,
-        needle: str,
-    ) -> tuple[str, int] | None:
-        # 1) Direct para_uid lookup WITH defensive text verification (protects against COM SaveAs reflow!)
-        if sn in sec_paras and 0 <= uid < len(sec_paras[sn]):
-            cand_raw = _raw_para_text(sec_paras[sn][uid])
-            if not needle or needle in cand_raw:
-                return (sn, uid)
-            if orig_para_text and normalize_hwp_token(cand_raw) == normalize_hwp_token(orig_para_text):
-                return (sn, uid)
-        # 2) Exact normalized paragraph text + dup_rank fallback
-        clean_p = normalize_hwp_token(orig_para_text)
-        cands = para_text_index.get(clean_p, []) if clean_p else []
-        if cands:
-            pick = cands[orig_dup_rank] if orig_dup_rank < len(cands) else cands[-1]
-            return pick
-        # 3) Last-resort substring search across sections
-        if needle:
-            for s_name, plist in sec_paras.items():
-                for p_u, p_el in enumerate(plist):
-                    if needle in _raw_para_text(p_el):
-                        return (s_name, p_u)
-        return None
-
-    # Resolve target paragraphs for each selected rule issue (supports multi-segment stitched rules!)
-    resolved: list[tuple[str, int, str, int, LocalRuleIssue]] = []
-    for r in selected_rules:
-        if r.segment_targets:
-            any_t = False
-            for t in r.segment_targets:
-                frag = str(t.get("fragment_text", "") or r.matched_text)
-                if not frag:
-                    continue
-                hit = _resolve_one_target(
-                    str(t.get("section_name", r.section_name)),
-                    int(t.get("para_uid", -1)),
-                    str(t.get("orig_para_text", "")),
-                    int(t.get("orig_dup_rank", 0)),
-                    frag,
-                )
-                if hit is not None:
-                    resolved.append((hit[0], hit[1], frag, int(t.get("char_start", -1)), r))
-                    any_t = True
-            if not any_t:
-                r.action = IssueAction.REPORT_ONLY
-            continue
-
-        hit = _resolve_one_target(
-            r.section_name,
-            r.para_uid,
-            r.orig_para_text,
-            r.orig_dup_rank,
-            r.matched_text,
-        )
-        if hit is not None:
-            resolved.append((hit[0], hit[1], r.matched_text, r.char_start, r))
-        else:
-            r.action = IssueAction.REPORT_ONLY
-
-    # Sort descending by char_start per paragraph so right-to-left XML edits never shift earlier offsets!
-    resolved.sort(key=lambda tup: (tup[0], tup[1], -(tup[3] if tup[3] >= 0 else 0)))
-
-    severity_color = {
-        RuleSeverity.HIGH: "#FFCDD2",    # Soft rose/red for mandatory NEIS rule violations
-        RuleSeverity.MEDIUM: "#FFE0B2",  # Soft amber for verification-recommended findings
-        RuleSeverity.LOW: "#E1F5FE",     # Soft sky blue for informational notices
-    }
-
-    applied_spans: dict[tuple[str, int], list[tuple[int, int]]] = {}
-    rule_marked_any: set[int] = set()
-    total = len(resolved)
-    any_modified = False
-
-    for idx, (sn, uid, target_frag, hint_cs, r) in enumerate(resolved, start=1):
-        emit(90 + int(4 * idx / max(1, total)), f"기재요령 형광펜+메모 표시 중 ({idx}/{total}): '{target_frag}'")
-        p_el = sec_paras[sn][uid]
-        raw_txt = _raw_para_text(p_el)
-        used = applied_spans.setdefault((sn, uid), [])
-        span = _locate_span_in_raw_para(raw_txt, target_frag, hint_cs, used)
-        if span is None:
-            continue
-        s_pos, e_pos = span
-        memo_body = (
-            f"[기재요령 · {r.rule_type} ({r.severity.value})]\n"
-            f"감지 표현: '{r.matched_text}'\n"
-            f"안내: {r.recommendation}"
-        )
-        color = severity_color.get(r.severity, "#FFE0B2")
-        ok = _apply_single_xml_edit(
-            p_el=p_el,
-            span_start=s_pos,
-            span_end=e_pos,
-            orig_word=target_frag,
-            replacement="",
-            use_track=False,
-            memo_text=memo_body,
-            tcs_el=None,
-            author_id=1,
-            id_counter=id_counter,
-            memo_pr_id=memo_pr_id,
-            iso_now=iso_now,
-            markpen_color=color,
-        )
-        if ok:
-            used.append((s_pos, e_pos))
-            rule_marked_any.add(id(r))
-            any_modified = True
-
-    for r in selected_rules:
-        if id(r) in rule_marked_any:
-            r.action = IssueAction.HIGHLIGHT_MEMO
-        else:
-            r.action = IssueAction.REPORT_ONLY
-
-    if any_modified:
-        updated_bytes: dict[str, bytes] = {
-            "Contents/header.xml": etree.tostring(hdr_root, xml_declaration=True, encoding="UTF-8", standalone=True)
-        }
-        for sn, root in sec_roots.items():
-            updated_bytes[sn] = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
-
-        tmp_out = working_hwpx.with_suffix(".hwpx.tmp")
-        with zipfile.ZipFile(tmp_out, "w") as zout:
-            for info, orig_data in zip_entries:
-                data = updated_bytes.get(info.filename, orig_data)
-                new_info = copy.copy(info)
-                if info.filename == "mimetype":
-                    new_info.compress_type = zipfile.ZIP_STORED
-                zout.writestr(new_info, data)
-        tmp_out.replace(working_hwpx)
-
-    return warnings
+    """Compatibility entry point for direct rule-only calls."""
+    return apply_review_to_hwpx_xml(working_hwpx, [], rule_issues, CheckOptions(), progress_cb, _legacy=True)

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from saenggibu_checker.korean_checker import get_kiwi
 from saenggibu_checker.models import CheckOptions, MarkMode, SpacingPolicy
-from saenggibu_checker.pipeline import create_best_engine, run_check_pipeline
+from saenggibu_checker.pipeline import LocalOnlyEngine, create_best_engine, run_check_pipeline
 from saenggibu_checker.security import detect_hancom_installation
 from saenggibu_checker.settings import load_app_settings
 from saenggibu_checker.whitelist import load_word_list_file
@@ -37,6 +37,17 @@ def _cmd_doctor() -> int:
 
 def _cmd_check(args: argparse.Namespace) -> int:
     cfg = load_app_settings()
+    for path in (args.whitelist, args.forbidden):
+        if path and not Path(path).is_file():
+            raise ValueError(f"추가 사전 파일이 없습니다 — {path}")
+    review = cfg.review_options()
+    if args.min_school_days is not None and not 0 <= args.min_school_days <= 366:
+        raise ValueError("수업일수 기준은 0~366 사이로 지정하세요.")
+    review["disabled_rules"] = list(dict.fromkeys([*cfg.disabled_rules, *args.disable_rule]))
+    for key in review:
+        override = getattr(args, key, None)
+        if override is not None:
+            review[key] = override
     wl = load_word_list_file(Path(args.whitelist)) if args.whitelist else (cfg.whitelist_words if cfg.use_custom_dictionaries else [])
     fw = load_word_list_file(Path(args.forbidden)) if args.forbidden else (cfg.all_forbidden_words() if cfg.use_custom_dictionaries else [])
 
@@ -46,7 +57,8 @@ def _cmd_check(args: argparse.Namespace) -> int:
         auto_extract_student_names=not args.no_auto_students,
         enable_local_rules=not args.no_local_rules,
         generate_xlsx_report=not args.no_xlsx,
-        merge_split_table_cells=not args.no_merge_splits,
+        merge_split_table_cells=cfg.merge_split_table_cells and not args.no_merge_splits,
+        **review,
         school_level=args.school_level or cfg.school_level,
         officer_separator_pref=cfg.officer_separator_pref,
         exclude_volunteer_all=cfg.exclude_volunteer_all,
@@ -75,14 +87,26 @@ def _cmd_check(args: argparse.Namespace) -> int:
     def on_progress(pct: int, msg: str) -> None:
         print(f"[{pct:3d}%] {msg}")
 
-    shared_engine = create_best_engine(opts)
+    read_only = all(Path(f).suffix.lower() in (".xlsx", ".xlsm", ".pdf") for f in args.files)
+    shared_engine = LocalOnlyEngine() if args.local_only or read_only else create_best_engine(opts)
+    failed = False
     try:
         for target in args.files:
             p = Path(target)
             print(f"\n>>> 점검 시작: {p}")
-            res = run_check_pipeline(p, options=opts, progress_cb=on_progress, engine=shared_engine)
+            try:
+                res = run_check_pipeline(p, options=opts, progress_cb=on_progress, engine=shared_engine)
+            except Exception as exc:
+                print(f"  [실패] {exc}")
+                failed = True
+                continue
             print(f"  실행 모드   : {res.engine_mode} ({res.hwp_version})")
-            print(f"  결과 HWPX   : {res.output_hwpx_path}")
+            if res.output_hwpx_path:
+                print(f"  결과 HWPX   : {res.output_hwpx_path}")
+            else:
+                print("  원문 검토 전용")
+            if res.count_report_only or (opts.generate_xlsx_report and not res.xlsx_report_path):
+                failed = True
             if res.xlsx_report_path:
                 print(f"  Excel 리포트: {res.xlsx_report_path}")
             print(
@@ -99,20 +123,20 @@ def _cmd_check(args: argparse.Namespace) -> int:
                     print(f"  [경고] {w}")
     finally:
         shared_engine.close()
-    return 0
+    return int(failed)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="saenggibu-checker",
-        description="학교생활기록부 HWPX 오탈자·기재요령 자동 점검기 (100% 오프라인 · 탈사용자사전)",
+        description="학교생활기록부 오탈자·기재요령 오프라인 점검기",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("doctor", help="현재 PC의 한컴오피스(COM/호환 모드), 사용자 사전 및 오프라인 엔진 진단")
 
-    p_chk = sub.add_parser("check", help="하나 이상의 .hwpx/.hwp 파일 오탈자·기재요령 점검 및 수정표시 적용")
-    p_chk.add_argument("files", nargs="+", help="점검할 .hwpx 또는 .hwp 파일 경로")
+    p_chk = sub.add_parser("check", help="HWPX/HWP 수정표시, XLSX/XLSM/PDF 읽기 전용 점검")
+    p_chk.add_argument("files", nargs="+", help="점검할 .hwpx, .hwp, .xlsx, .xlsm 또는 .pdf 파일 경로")
     p_chk.add_argument(
         "--mode",
         choices=[m.value for m in MarkMode],
@@ -131,6 +155,18 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="학교급 (바이트 한도 기준: elementary/middle/high)",
     )
+    p_chk.add_argument("--local-only", action="store_true", help="한글을 실행하지 않고 로컬 검사만 수행")
+    p_chk.add_argument("--school-year", type=int, help="기재요령 적용 학년도")
+    p_chk.add_argument("--min-school-days", type=int, help="학년말 수업일수 참고 기준 (0~366, 0은 미사용)")
+    p_chk.add_argument("--disable-rule", action="append", default=[], help="검사에서 제외할 세부 규칙 ID (여러 번 지정 가능)")
+    for opt, label in (("check-private-records", "민감 기재 위치 확인 (검토 전용)"),
+                       ("check-paste-traces", "붙여넣기 흔적 확인"), ("year-end", "학년말 마감 후 점검"), ("check-missing", "빈칸·과목 누락"),
+                       ("check-near-duplicates", "같은 반의 긴 문장에서 제한된 부사형 차이 대조"),
+                       ("check-extended-duplicates", "10자 이상과 4명 이상 공통 문장 추가 대조"),
+                       ("check-attendance", "출결 대조"), ("check-volunteer-records", "봉사 실적 확인"),
+                       ("check-club-records", "동아리 유형 확인"), ("check-calendar", "달력 날짜"),
+                       ("check-additional-rules", "추가 기재 표현"), ("check-perspective", "서술 시점")):
+        p_chk.add_argument("--" + opt, action=argparse.BooleanOptionalAction, default=None, help=label)
     p_chk.add_argument("--output-dir", default=None, help="결과 저장 폴더 (미지정 시 원본 파일 폴더)")
     p_chk.add_argument("--whitelist", default=None, help="(선택) 추가 예외 단어 .txt 파일 경로")
     p_chk.add_argument("--forbidden", default=None, help="(선택) 추가 기재 금지어 .txt 파일 경로")
@@ -142,7 +178,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "doctor":
         return _cmd_doctor()
-    return _cmd_check(args)
+    try:
+        return _cmd_check(args)
+    except ValueError as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":

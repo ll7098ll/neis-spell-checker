@@ -16,9 +16,10 @@ Two complementary responsibilities:
 from __future__ import annotations
 
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import date
 
+from saenggibu_checker.rule_catalog import RecordView, record_views
 from saenggibu_checker.models import (
     CellRecord,
     LocalRuleIssue,
@@ -39,7 +40,7 @@ _SCOPE_WORDS = (
 )
 
 # Officer position titles
-_TITLE_WORDS = r"(?:부회장|회장|부반장|반장|대의원|임원|총무|서기)"
+_TITLE_WORDS = r"(?:부회장|회장|부반장|반장|대의원|임원|총무|서기|부장)"
 
 # Flexible date pattern inside or adjacent to officer mention: catches valid AND malformed forms!
 _DATE_PART = r"(?P<y1>\d{2,4})\s*(?P<dsep1>[.\-/])\s*(?P<m1>\d{1,2})\s*(?P<dsep2>[.\-/])\s*(?P<d1>\d{1,2})(?P<dot1>\.?)"
@@ -50,7 +51,7 @@ _PERIOD_CORE = rf"{_DATE_PART}\s*(?P<rsep>[\-~–—])\s*{_DATE_PART2}"
 OFFICER_MENTION_RE = re.compile(
     rf"(?<![가-힣])"
     rf"{_SEMESTER_PREFIX}"
-    rf"(?P<scope>{_SCOPE_WORDS})?\s*"
+    rf"(?:(?P<scope>{_SCOPE_WORDS})\s*)?"
     rf"(?P<title>{_TITLE_WORDS})"
     rf"(?:\s*(?P<open_p>[\(\[]?)\s*(?P<period>{_PERIOD_CORE})\s*(?P<close_p>[\)\]]?))?"
 )
@@ -65,7 +66,7 @@ _NON_OFFICER_AFTER_RE = re.compile(
     r"^\s*(?:선거|후보|투표|선출\s*과정|선출\s*대회|추천|추대|을\s*도와|를\s*도와|과\s*함께|와\s*함께|과\s*협력|와\s*협력|의\s*의견|의\s*안내|의\s*지시|들[과와을를이의은는]?)"
 )
 _NON_OFFICER_BEFORE_RE = re.compile(
-    r"(?:동아리|모둠|조|팀|부서|클럽|학부모|운영위원회|위원회|어머니|아버지)\s*$"
+    r"(?:동아리|모둠|조|팀|부서|클럽|학부모|운영위원회|위원회|어머니|아버지)[ \t]*$"
 )
 
 # Active role-holding cue immediately after officer title (required when NO period is attached)
@@ -73,8 +74,35 @@ _ACTIVE_HOLDER_AFTER_RE = re.compile(
     r"^\s*(?:으로(?:서|써)?|로(?:서|써)?|을\s*(?:맡|역임|수행|지내)|를\s*(?:맡|역임|수행|지내)|에\s*(?:선출|임명|당선)|이\s*(?:되|되어|됨)|가\s*(?:되|되어|됨)|임\.|임$|활동)"
 )
 
-# Strict NEIS standard date token: YYYY.MM.DD.
-_STRICT_DATE_RE = re.compile(r"^\d{4}\.\d{2}\.\d{2}\.$")
+_NONSTANDARD_PERIOD = re.compile(r"^\s*[\[(]([^)\]\n]{4,72})[)\]]")
+_SPECIAL_TERM = re.compile(r"전입|전출|재선출|보궐|중도\s*사퇴|전학|학적\s*변동")
+
+
+def _period_hint(tail: str) -> re.Match[str] | None:
+    possible = _NONSTANDARD_PERIOD.match(tail)
+    if possible and re.search(r"\d{1,2}\s*월|\d{2,4}\s*[년./-]|~|현재", possible[1]):
+        return possible
+    return None
+
+
+def _nonstandard_dates(period: str) -> tuple[date | None, date | None, list[str]]:
+    """Check the calendar independently of a nonstandard separator or missing year."""
+    halves = re.split(r"[~∼～–—]|(?<!\d)-|부터", period, maxsplit=1)
+    parsed: list[date | None] = [None, None]
+    messages = []
+    for i, half in enumerate(halves):
+        fields = [int(n) for n in re.findall(r"\d+", half)]
+        if len(fields) == 2 and i and parsed[0]:
+            fields.insert(0, parsed[0].year)
+        if len(fields) != 3:
+            continue
+        try:
+            parsed[i] = date(*fields)
+        except (ValueError, OverflowError):
+            messages.append(f"{'종료일' if i else '시작일'}이 실제 달력에 존재하지 않는 날짜입니다.")
+    if parsed[0] and parsed[1] and parsed[0] >= parsed[1]:
+        messages.append("시작일이 종료일보다 늦거나 같습니다.")
+    return parsed[0], parsed[1], messages
 
 
 def find_officer_protected_spans(text: str) -> list[tuple[int, int]]:
@@ -87,11 +115,14 @@ def find_officer_protected_spans(text: str) -> list[tuple[int, int]]:
 
     for m in OFFICER_MENTION_RE.finditer(text):
         has_scope = bool(m.group("scope"))
-        has_period = bool(m.group("period"))
+        extra = _period_hint(text[m.end():m.end() + 80]) if not m.group("period") else None
+        has_period = bool(m.group("period") or extra)
         has_sem = bool(m.group("sem"))
         if not (has_scope or has_period or has_sem):
             continue
         s, e = m.start(), m.end()
+        if extra:
+            e += extra.end()
         # Extend through immediate postposition (e.g. '으로서', '으로', '을', '이')
         tail = text[e: e + 5]
         m_tail = re.match(r"^(?:으로서|으로써|로서|로써|으로|로|을|를|은|는|이|가|의|임)", tail)
@@ -169,53 +200,6 @@ def _infer_dominant_school_year(records: list[CellRecord]) -> int | None:
     return years.most_common(1)[0][0]
 
 
-def _resolve_text_coords(
-    rec: CellRecord,
-    stitched_by_rec: dict[int, list[StitchedParagraph]],
-    matched_text: str,
-    approx_pos: int,
-) -> tuple[str, int, str, int, int, int, list[dict]]:
-    """Resolve `(section_name, para_uid, orig_para_text, orig_dup_rank, char_start, char_end, segment_targets)`."""
-    st_list = stitched_by_rec.get(id(rec), [])
-    for sp in st_list:
-        idx = sp.virtual_text.find(matched_text)
-        if idx >= 0 and sp.segments:
-            end = idx + len(matched_text)
-            seg_targets: list[dict] = []
-            for seg in sp.segments:
-                ov_s = max(idx, seg.virtual_start)
-                ov_e = min(end, seg.virtual_end)
-                if ov_s < ov_e:
-                    o_s = seg.orig_offset + (ov_s - seg.virtual_start)
-                    o_e = seg.orig_offset + (ov_e - seg.virtual_start)
-                    seg_targets.append({
-                        "section_name": seg.section_name,
-                        "para_uid": seg.para_uid,
-                        "orig_para_text": seg.orig_para_text,
-                        "orig_dup_rank": seg.orig_dup_rank,
-                        "char_start": o_s,
-                        "char_end": o_e,
-                        "fragment_text": sp.virtual_text[ov_s:ov_e],
-                    })
-            if seg_targets:
-                t0 = seg_targets[0]
-                return (
-                    t0["section_name"],
-                    t0["para_uid"],
-                    t0["orig_para_text"],
-                    t0["orig_dup_rank"],
-                    t0["char_start"],
-                    t0["char_end"],
-                    seg_targets if len(seg_targets) > 1 else [],
-                )
-    # Fallback to direct CellRecord paragraphs
-    for p_txt, p_uid in zip(rec.paragraphs, rec.para_uids):
-        idx = p_txt.find(matched_text)
-        if idx >= 0:
-            return rec.section_name, p_uid, p_txt, 0, idx, idx + len(matched_text), []
-    return rec.section_name, (rec.para_uids[0] if rec.para_uids else -1), "", 0, -1, -1, []
-
-
 def _is_club_only_column(rec: CellRecord) -> bool:
     """Return True ONLY for pure club/sports-club columns (NOT merged '자율·자치/동아리' columns!)."""
     role = re.sub(r"\s+", "", rec.column_role or "")
@@ -240,11 +224,18 @@ def _classify_semester(sem_group: str | None, start_d: date | None, end_d: date 
     return "미상"
 
 
+def _class_key(rec: CellRecord) -> tuple[str, ...]:
+    if rec.student_key.startswith("unknown/") or rec.field_state == "uncertain":
+        return (rec.field_key or rec.student_key,)
+    return (rec.grade, rec.class_no)
+
+
 def analyze_officer_records(
     logical_records: list[CellRecord],
     stitched_paragraphs: list[StitchedParagraph] | None = None,
     *,
     preferred_sep: str = "auto",
+    views: list[RecordView] | None = None,
 ) -> tuple[list[OfficerRecord], list[LocalRuleIssue]]:
     """Extract and validate all student officer records across the document (zero user dictionary!).
 
@@ -253,21 +244,23 @@ def analyze_officer_records(
     officer_records: list[OfficerRecord] = []
     issues: list[LocalRuleIssue] = []
 
-    stitched_by_rec: dict[int, list[StitchedParagraph]] = {}
-    for sp in (stitched_paragraphs or []):
-        stitched_by_rec.setdefault(id(sp.primary_record), []).append(sp)
-
-    dom_year = _infer_dominant_school_year(logical_records)
+    if views is None:
+        views = record_views(logical_records, stitched_paragraphs)
+    years_by_class = defaultdict(list)
+    for view in views:
+        if view.text:
+            years_by_class[_class_key(view.rec)].append(view.rec)
+    years = {k: _infer_dominant_school_year(v) for k, v in years_by_class.items()}
 
     # Track parsed entries for class-wide cross-consistency checks
     parsed_entries: list[dict] = []
 
-    for rec in logical_records:
-        if rec.is_system_cell:
-            continue
+    for view in views:
+        rec = view.rec
+        dom_year = years.get(_class_key(rec))
         # Skip pure 동아리활동 cells for '동아리 회장/부회장' unless explicit 학급/전교/학생자치회 scope is present
         is_club_col = _is_club_only_column(rec)
-        text = rec.text or ""
+        text = view.text
         if not text:
             continue
 
@@ -281,7 +274,7 @@ def analyze_officer_records(
 
             s_pos, e_pos = m.start(), m.end()
             before_ctx = text[max(0, s_pos - 16): s_pos]
-            after_ctx = text[e_pos: min(len(text), e_pos + 24)]
+            after_ctx = text[e_pos:e_pos + 80]
 
             # Filter out non-officer mentions (e.g. '동아리 회장', '회장 선거', '회장을 도와')
             if _NON_OFFICER_BEFORE_RE.search(before_ctx):
@@ -292,18 +285,23 @@ def analyze_officer_records(
             nonstd_paren_period = ""
             if not period_raw:
                 # Detect non-standard Korean/partial period inside parens (e.g. '(2025년 3월 1일 ~ 8월 18일)')
-                m_nonstd = re.match(r"^\s*\(([^)\n]{4,36})\)", after_ctx)
-                if m_nonstd and re.search(r"\d{1,2}\s*월|\d{2,4}\s*년|~|현재", m_nonstd.group(1)):
+                m_nonstd = _period_hint(after_ctx)
+                if m_nonstd:
                     nonstd_paren_period = m_nonstd.group(1).strip()
                     e_pos += m_nonstd.end()
-                    after_ctx = text[e_pos: min(len(text), e_pos + 24)]
+                    after_ctx = text[e_pos:e_pos + 80]
                 else:
                     if _NON_OFFICER_AFTER_RE.search(after_ctx):
                         continue
-                    if not _ACTIVE_HOLDER_AFTER_RE.search(after_ctx):
+                    # A scope + title alone on its own line is also a record.
+                    # A title in narrative prose still needs a role-holding cue.
+                    before_line = text[text.rfind("\n", 0, s_pos) + 1:s_pos].strip()
+                    standalone = (scope and not before_line
+                                  and re.match(r"^[ \t]*\.?[ \t]*(?:\n|$)", after_ctx))
+                    if not standalone and not _ACTIVE_HOLDER_AFTER_RE.search(after_ctx):
                         continue
                     # Require at least scope or semester when no period, unless title is '학급회장' etc. (caught in scope)
-                    if not scope and not sem_g and title in ("임원", "총무", "서기"):
+                    if not scope and not sem_g and title in ("임원", "총무", "서기", "부장"):
                         continue
 
             role_parts = []
@@ -336,6 +334,8 @@ def analyze_officer_records(
             # Check 2: Period missing completely OR non-standard Korean format
             if not period_raw and nonstd_paren_period:
                 period_raw = nonstd_paren_period
+                start_d, end_d, errors = _nonstandard_dates(period_raw)
+                entry_notes.extend(errors)
                 entry_notes.append(
                     f"기간 표기 형식 확인 필요 ('{nonstd_paren_period}' — 한글/비표준 형식). 권장 표기: (2026.03.01.-2026.08.18.)"
                 )
@@ -356,7 +356,7 @@ def analyze_officer_records(
                 norm_sep = "-" if rsep in ("-", "–", "—") else "~"
 
                 # Check 3A: Parentheses balance / presence
-                if not open_p or not close_p:
+                if open_p != "(" or close_p != ")":
                     entry_notes.append("임원 재임 기간은 괄호 '( )' 안에 병기해야 합니다.")
                     entry_severities.append(RuleSeverity.HIGH)
 
@@ -466,6 +466,7 @@ def analyze_officer_records(
             sem_hint = _classify_semester(sem_g, start_d, end_d)
             off_rec = OfficerRecord(
                 student_name=rec.student_name or "(학생 미상)",
+                student_key=rec.student_key,
                 location=rec.location,
                 role_text=role_label,
                 period_text=period_raw if period_raw else "(기간 미기재)",
@@ -479,48 +480,70 @@ def analyze_officer_records(
             )
             officer_records.append(off_rec)
 
-            coords = _resolve_text_coords(rec, stitched_by_rec, full_matched, s_pos)
+            special_term = bool(_SPECIAL_TERM.search(sentence))
             parsed_entries.append({
                 "off_rec": off_rec,
                 "rec": rec,
-                "matched_text": full_matched,
                 "context": context_snip,
-                "coords": coords,
+                "view": view,
+                "start": s_pos,
+                "end": s_pos + len(full_matched),
+                "special_term": special_term,
+                "scope": "학급" if "학급" in scope else scope,
                 "notes": entry_notes,
                 "severities": entry_severities,
             })
 
-    # Check 5: Class-wide cross-consistency across all officer records in the same document!
+    classes = defaultdict(list)
+    for ent in parsed_entries:
+        classes[_class_key(ent["rec"])].append(ent)
+    for entries in classes.values():
+        _compare_terms(entries, preferred_sep)
+
+    for ent in parsed_entries:
+        if ent["notes"]:
+            severity = RuleSeverity.HIGH if RuleSeverity.HIGH in ent["severities"] else RuleSeverity.MEDIUM
+            issues.append(ent["view"].finding(
+                "cc-officer", " / ".join(dict.fromkeys(ent["notes"])), ent["start"], ent["end"],
+                context=ent["context"], severity=severity,
+            ))
+    return officer_records, issues
+
+
+def _compare_terms(parsed_entries: list[dict], preferred_sep: str) -> None:
     # 5A. Separator consistency ('-' vs '~')
     seps = Counter(e["off_rec"].separator for e in parsed_entries if e["off_rec"].separator)
     if preferred_sep == "auto" and len(seps) > 1:
-        majority_sep = seps.most_common(1)[0][0]
+        majority_sep, count = seps.most_common(1)[0]
+        tied = count * 2 <= seps.total()
         for ent in parsed_entries:
             o = ent["off_rec"]
-            if o.separator and o.separator != majority_sep:
-                note = (
-                    f"같은 문서 내 임원 기간 연결기호가 혼용되었습니다 "
-                    f"(다수 '{majority_sep}' vs 현재 '{o.separator}'). 하나로 통일하세요."
-                )
+            if o.separator and (tied or o.separator != majority_sep):
+                note = "같은 반에서 임원 기간 연결기호가 혼용되었습니다. 표기 기준을 확인하세요."
                 o.notes.append(note)
                 o.status = "확인 필요"
                 ent["notes"].append(note)
                 ent["severities"].append(RuleSeverity.MEDIUM)
 
     # 5B. Period date consistency per semester group (1학기 / 2학기 / 연간)
-    by_sem: dict[str, list[dict]] = {}
+    by_sem = defaultdict(list)
     for ent in parsed_entries:
         o = ent["off_rec"]
-        if o.semester_hint in ("1학기", "2학기", "연간") and o.start_date and o.end_date:
-            by_sem.setdefault(o.semester_hint, []).append(ent)
+        if (not ent["special_term"] and o.separator and o.semester_hint in ("1학기", "2학기", "연간")
+                and o.start_date and o.end_date and o.start_date < o.end_date):
+            by_sem[o.semester_hint, ent["scope"]].append(ent)
 
-    for sem_label, group in by_sem.items():
+    for (sem_label, _scope), group in by_sem.items():
         if len(group) < 2:
             continue
-        pair_counts = Counter((e["off_rec"].start_date, e["off_rec"].end_date) for e in group)
+        distinct = {(e["off_rec"].student_key or e["off_rec"].student_name,
+                     e["off_rec"].start_date, e["off_rec"].end_date) for e in group}
+        pair_counts = Counter((a, b) for _, a, b in sorted(distinct))
         if len(pair_counts) <= 1:
             continue
         top_pair, top_cnt = pair_counts.most_common(1)[0]
+        if top_cnt * 2 <= pair_counts.total():
+            top_cnt = 1
         # Flag any entry differing from the majority (or flag all if 1:1 tie so teacher checks which date is official!)
         top_fmt = f"{top_pair[0].replace('-', '.')}.-{top_pair[1].replace('-', '.')}."
         for ent in group:
@@ -530,43 +553,15 @@ def analyze_officer_records(
                 continue
             if top_cnt == 1:
                 note = (
-                    f"문서 내 '{sem_label}' 임원 재임 기간이 학생마다 다르게 표기되었습니다 "
+                    f"같은 반 '{sem_label}' 임원 재임 기간이 다르게 표기되었습니다 "
                     f"(현재: {o.period_text}). 학사일정 기준 기간을 확인하세요."
                 )
             else:
                 note = (
-                    f"같은 문서 내 다수 '{sem_label}' 임원 기간({top_fmt}, {top_cnt}명)과 "
+                    f"같은 반 다수 '{sem_label}' 임원 기간({top_fmt}, {top_cnt}명)과 "
                     f"날짜가 다릅니다(현재: {o.period_text}). 오기 여부를 확인하세요."
                 )
             o.notes.append(note)
             o.status = "확인 필요"
             ent["notes"].append(note)
-            ent["severities"].append(RuleSeverity.HIGH)
-
-    # Emit one consolidated LocalRuleIssue per flagged officer entry (clean, zero clutter!)
-    for ent in parsed_entries:
-        if not ent["notes"]:
-            continue
-        sev = RuleSeverity.HIGH if RuleSeverity.HIGH in ent["severities"] else RuleSeverity.MEDIUM
-        sn, uid, orig_p, dup_r, cs, ce, seg_targets = ent["coords"]
-        issues.append(
-            LocalRuleIssue(
-                rule_type="임원기록 표기",
-                location=ent["rec"].location,
-                matched_text=ent["matched_text"],
-                context=ent["context"],
-                recommendation=" / ".join(dict.fromkeys(ent["notes"])),
-                severity=sev,
-                selected=(sev == RuleSeverity.HIGH),
-                student_name=ent["rec"].student_name,
-                section_name=sn,
-                para_uid=uid,
-                orig_para_text=orig_p,
-                orig_dup_rank=dup_r,
-                char_start=cs,
-                char_end=ce,
-                segment_targets=seg_targets,
-            )
-        )
-
-    return officer_records, issues
+            ent["severities"].append(RuleSeverity.MEDIUM)

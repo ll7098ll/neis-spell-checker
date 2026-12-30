@@ -24,6 +24,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+from contextlib import ExitStack
 from pathlib import Path
 
 from saenggibu_checker.hwp_compat import (
@@ -47,13 +48,15 @@ from saenggibu_checker.models import (
     SpellIssue,
     StitchedParagraph,
 )
-from saenggibu_checker.security import get_running_hwp_pids, terminate_pids
+from saenggibu_checker.quiet_hancom import current_window, quiet_spell_windows
+from saenggibu_checker.security import get_running_hwp_pids
 from saenggibu_checker.spacing_filter import (
     classify_spell_issue,
     deduplicate_stage1_issues,
     default_selected_for_kind,
     detect_extra_obvious_spacing_issues,
     mark_document_repeated_terms,
+    review_hancom_suggestions,
     match_neis_system_exclusion,
     sanitize_obvious_spacing_suggestions,
 )
@@ -217,78 +220,41 @@ def match_context_to_staged_paragraph(
     min_para_idx: int,
     min_char_pos: int,
 ) -> tuple[int, int, int, str]:
-    """Locate `(para_idx, char_start, char_end, anchor)` monotonically in `staged_paragraphs`."""
+    """Only return a unique occurrence in the supplied context.
+
+    A context-only lookup can identify a paragraph to assist word extraction,
+    but can never supply a writable range. The cursor is a lower bound.
+    """
     ctx = normalize_hwp_token(context)
     word = normalize_hwp_token(flagged_word)
-    n_paras = len(staged_paragraphs)
-    if n_paras == 0:
-        return -1, -1, -1, word
-
-    def _find_in_para(p_idx: int, start_from: int, require_ctx: bool = False) -> tuple[int, int, str] | None:
-        vtxt = staged_paragraphs[p_idx].virtual_text
-        if not vtxt:
-            return None
-        # 1) Prefer exact context match inside vtxt
-        if ctx:
-            c_idx = vtxt.find(ctx, start_from)
-            if c_idx < 0 and start_from > 0:
-                c_idx = vtxt.find(ctx, max(0, start_from - len(ctx)))
-            if c_idx >= 0:
-                if word:
-                    w_rel = ctx.find(word)
-                    if w_rel >= 0:
-                        ws = c_idx + w_rel
-                        we = ws + len(word)
-                        anchor = vtxt[max(0, ws - 8):we]
-                        return ws, we, anchor
-                    w_idx = vtxt.find(word, max(0, c_idx - 4))
-                    if w_idx >= 0 and w_idx <= c_idx + len(ctx) + 4:
-                        we = w_idx + len(word)
-                        return w_idx, we, vtxt[max(0, w_idx - 8):we]
-                return c_idx, c_idx + len(ctx), ctx
-        if require_ctx:
-            return None
-        # 2) Try word match directly
-        if word:
-            w_idx = vtxt.find(word, start_from)
-            if w_idx >= 0:
-                we = w_idx + len(word)
-                return w_idx, we, vtxt[max(0, w_idx - 8):we]
-        return None
-
-    start_p = max(0, min_para_idx)
-
-    # First pass: exact context search from min_para_idx forward (high confidence)
-    if ctx:
-        for p_idx in range(start_p, n_paras):
-            vtxt = staged_paragraphs[p_idx].virtual_text
-            sf = min_char_pos if p_idx == start_p else 0
-            if ctx in vtxt[sf:] or (p_idx == start_p and ctx in vtxt[max(0, sf - len(ctx)):]):
-                hit = _find_in_para(p_idx, sf, require_ctx=True)
-                if hit is not None:
-                    return p_idx, hit[0], hit[1], hit[2]
-
-    # Second pass: bounded local lookahead (<=12 paras) for word-only fallback (prevents cursor runaway!)
-    local_end = min(n_paras, start_p + 12)
-    for p_idx in range(start_p, local_end):
-        sf = min_char_pos if p_idx == start_p else 0
-        hit = _find_in_para(p_idx, sf, require_ctx=False)
-        if hit is not None:
-            return p_idx, hit[0], hit[1], hit[2]
-
-    # Third pass: remaining forward paragraphs
-    for p_idx in range(local_end, n_paras):
-        hit = _find_in_para(p_idx, 0, require_ctx=False)
-        if hit is not None:
-            return p_idx, hit[0], hit[1], hit[2]
-
-    # Fourth pass: fallback scan from beginning in case cursor overshot
-    for p_idx in range(0, min(n_paras, start_p)):
-        hit = _find_in_para(p_idx, 0, require_ctx=False)
-        if hit is not None:
-            return p_idx, hit[0], hit[1], hit[2]
-
-    return -1, -1, -1, word
+    missing = (-1, -1, -1, word)
+    if not ctx and not word:
+        return missing
+    candidate = None
+    for index in range(max(0, min_para_idx), len(staged_paragraphs)):
+        text = staged_paragraphs[index].virtual_text
+        cursor = min_char_pos if index == min_para_idx else 0
+        needle = ctx or word
+        pos = text.find(needle, max(0, cursor - len(needle)))
+        while pos >= 0:
+            if not word:
+                if pos + len(ctx) > cursor:
+                    if candidate is not None:
+                        return missing
+                    candidate = (index, -1, -1, ctx)
+            else:
+                stop = pos + len(needle)
+                start = text.find(word, max(cursor, pos), stop)
+                if start >= 0:
+                    end = start + len(word)
+                    if text.find(word, start + 1, stop) >= 0:
+                        return missing
+                    hit = (index, start, end, text[max(0, start - 8):end])
+                    if candidate is not None and candidate != hit:
+                        return missing
+                    candidate = hit
+            pos = text.find(needle, pos + 1)
+    return candidate or missing
 
 
 def build_unique_staging_plan(
@@ -433,6 +399,7 @@ class NoComHancomEngine:
         self.product_name = product_name or "한컴오피스 한글"
         self.hwp_version = f"{file_version} ({self.product_name} · 호환 모드)" if file_version else f"{self.product_name} (호환 모드)"
         self._stealth = stealth
+        self.private_desktop: str | None = None
         self._spawned_pids: set[int] = set()
         self._pids_lock = threading.Lock()
 
@@ -447,11 +414,9 @@ class NoComHancomEngine:
         self.close()
 
     def close(self) -> None:
-        pids = self.all_tracked_pids()
-        if pids:
-            terminate_pids(pids)
-            with self._pids_lock:
-                self._spawned_pids.clear()
+        # The staging window is closed in the scan's finally block.
+        with self._pids_lock:
+            self._spawned_pids.clear()
 
     def _find_loaded_window_for_file(
         self,
@@ -519,20 +484,33 @@ class NoComHancomEngine:
         if not self.exe_path.exists():
             raise FileNotFoundError(f"한컴오피스 실행 파일을 찾을 수 없습니다: {self.exe_path}")
 
+        pre_pids = get_running_hwp_pids()
+        if self._stealth and pre_pids:
+            warnings.append("기존 한글 문서를 보호하기 위해 호환 모드의 한글 실행을 생략하고 로컬 점검만 했습니다.")
+            return self._finish_scan(
+                issues, warnings, False, emit, cell_records, staged_paragraphs, options, whitelist
+            )
         tmp_dir = Path(tempfile.mkdtemp(prefix="saenggibu_scan_nocom_"))
-        stage_stem = f"sgb_stage_{int(time.time() * 1000) % 1000000}"
+        stage_stem = f"sgb_stage_{tmp_dir.name[-8:]}"
         unique_staged, vtext_to_indices = build_unique_staging_plan(staged_paragraphs)
         stage_hml = build_staging_hml([sp.virtual_text for sp in unique_staged], tmp_dir / f"{stage_stem}.hml")
 
-        pre_pids = get_running_hwp_pids()
         proc: subprocess.Popen | None = None
         target_pid: int | None = None
         main_hwnd = 0
-        opened_in_existing_hwp = False
+        windows = ExitStack()
 
         emit(20, f"호환(No-COM) 모드로 {self.product_name} 맞춤법 검사기 준비 중...")
         try:
-            proc = subprocess.Popen([str(self.exe_path), str(stage_hml)], close_fds=True)
+            previous = current_window() if self._stealth else 0
+            startup = None
+            if self._stealth:
+                startup = subprocess.STARTUPINFO()
+                startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                startup.wShowWindow = win32con.SW_SHOWMINNOACTIVE
+            proc = subprocess.Popen(
+                [str(self.exe_path), str(stage_hml)], close_fds=True, startupinfo=startup
+            )
             with self._pids_lock:
                 self._spawned_pids.add(proc.pid)
 
@@ -540,26 +518,21 @@ class NoComHancomEngine:
             load_deadline = time.time() + max(12.0, options.step_timeout_sec)
             while time.time() < load_deadline:
                 if cancel_event is not None and cancel_event.is_set():
+                    # Wait for the specific staging window so the finally block
+                    # can close it, even when cancellation raced process startup.
                     was_cancelled = True
-                    break
                 cur_pids = get_running_hwp_pids()
                 new_pids = cur_pids - pre_pids
-                if new_pids:
-                    with self._pids_lock:
-                        self._spawned_pids.update(new_pids)
 
                 # Search among newly spawned PIDs first
                 h, p = self._find_loaded_window_for_file(stage_stem, new_pids | {proc.pid})
                 if h:
                     main_hwnd, target_pid = h, p
                     break
-                # If user already had Hwp.exe open, Hancom may reuse that process for the new tab/window
-                if pre_pids:
-                    h2, p2 = self._find_loaded_window_for_file(stage_stem, cur_pids)
-                    if h2:
-                        main_hwnd, target_pid = h2, p2
-                        opened_in_existing_hwp = p2 in pre_pids
-                        break
+                # A shared instance may have other open documents. Leave it untouched.
+                if pre_pids and self._find_loaded_window_for_file(stage_stem, pre_pids)[0]:
+                    warnings.append("한글이 기존 창을 재사용하여 자동 조작을 중단했습니다. 검사 임시 문서 탭을 확인해 주세요.")
+                    break
                 time.sleep(0.12)
 
             if was_cancelled:
@@ -572,8 +545,13 @@ class NoComHancomEngine:
                 )
             else:
                 emit(25, "한글 자체 맞춤법 검사(F8) 실행 중...")
-                if self._stealth and not opened_in_existing_hwp:
-                    make_window_stealth(main_hwnd)
+                if self.private_desktop:
+                    from .desktop_worker import _verify_window
+                    _verify_window(main_hwnd, self.private_desktop, target_pid)
+                windows.enter_context(quiet_spell_windows(
+                    target_pid, main_hwnd,
+                    enabled=self._stealth and not self.private_desktop and target_pid not in pre_pids, previous=previous,
+                ))
                 time.sleep(0.35)
 
                 auto.InitializeUIAutomationInCurrentThread()
@@ -607,14 +585,15 @@ class NoComHancomEngine:
                             post_key(th, win32con.VK_F8)
 
                     for f8_try in range(3):
+                        if cancel_event is not None and cancel_event.is_set():
+                            return [], warnings, True
+                        if self._find_loaded_window_for_file(stage_stem, {target_pid}) != (main_hwnd, target_pid):
+                            break
                         if f8_try < 2:
                             _post_f8_to_editor(main_hwnd)
                         else:
-                            try:
-                                mctrl = auto.ControlFromHandle(main_hwnd)
-                                mctrl.SendKeys("{F8}", waitTime=0.1)
-                            except Exception:
-                                post_key(main_hwnd, win32con.VK_F8)
+                            # SendKeys targets the user's active app if acquiring focus fails.
+                            post_key(main_hwnd, win32con.VK_F8)
 
                         wait_dl = time.time() + 3.0
                         while time.time() < wait_dl:
@@ -624,6 +603,8 @@ class NoComHancomEngine:
                                 pop_hwnd = ws.popup_hwnd
                                 pop_title = ws.popup_title
                                 break
+                            if cancel_event is not None and cancel_event.is_set():
+                                return [], warnings, True
                             time.sleep(0.06)
                         if spell_hwnd or pop_hwnd:
                             break
@@ -641,14 +622,20 @@ class NoComHancomEngine:
                         if adapter is None:
                             adapter = SpellDialogAdapter.attach(spell_hwnd, main_hwnd)
 
+                    if adapter is None and not pop_hwnd:
+                        warnings.append("맞춤법 창에 연결하지 못해 한글 검사를 완료하지 못했습니다. 로컬 점검 결과만 표시합니다.")
                     if adapter is not None:
                         # Start spellcheck if dialog opens in '시작' standby state
                         if adapter.needs_start():
                             for attempt in range(4):
+                                if cancel_event is not None and cancel_event.is_set():
+                                    break
                                 adapter.trigger_start()
                                 start_dl = time.time() + 1.5
                                 started = False
                                 while time.time() < start_dl:
+                                    if cancel_event is not None and cancel_event.is_set():
+                                        break
                                     ws = scan_hancom_windows(target_pid)
                                     if ws.popup_hwnd:
                                         pop_hwnd, pop_title = ws.popup_hwnd, ws.popup_title
@@ -659,7 +646,7 @@ class NoComHancomEngine:
                                         started = True
                                         break
                                     time.sleep(0.015)
-                                if started:
+                                if started or (cancel_event is not None and cancel_event.is_set()):
                                     break
                                 if attempt == 2:
                                     post_key(adapter.hwnd, win32con.VK_RETURN)
@@ -848,6 +835,9 @@ class NoComHancomEngine:
                                 adapter, ui_sig, target_pid, options.step_timeout_sec
                             )
 
+                        else:
+                            warnings.append("호환 모드의 검사 횟수 한도에 도달하여 일부 문단을 확인하지 못했습니다.")
+
                         # Cleanup any leftover dialog/popup
                         ws_end = scan_hancom_windows(target_pid)
                         if ws_end.popup_hwnd:
@@ -860,28 +850,27 @@ class NoComHancomEngine:
                     except Exception:
                         pass
         finally:
-            # Close ONLY the staging window / spawned PIDs (NEVER touch user's pre-existing Hwp.exe!)
-            if opened_in_existing_hwp and main_hwnd:
+            windows.close()
+            # A process started while we were waiting may belong to another user action.
+            # Only close a window whose PID, title and handle still identify our staging file.
+            if main_hwnd and target_pid and target_pid not in pre_pids:
                 try:
-                    post_close_window(main_hwnd)
-                except Exception:
-                    pass
-            else:
-                if main_hwnd:
-                    try:
+                    if self._find_loaded_window_for_file(stage_stem, {target_pid}) == (main_hwnd, target_pid):
                         post_close_window(main_hwnd)
-                        time.sleep(0.15)
-                    except Exception:
-                        pass
-                owned = self.all_tracked_pids() - pre_pids
-                if target_pid and target_pid not in pre_pids:
-                    owned.add(target_pid)
-                if owned:
-                    terminate_pids(owned)
-                with self._pids_lock:
-                    self._spawned_pids.clear()
+                        if proc is not None:
+                            proc.wait(timeout=2)
+                except (OSError, subprocess.TimeoutExpired):
+                    warnings.append("검사 임시 문서가 닫혔는지 확인할 수 없습니다.")
+            with self._pids_lock:
+                self._spawned_pids.clear()
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
+        return self._finish_scan(
+            issues, warnings, was_cancelled, emit, cell_records, staged_paragraphs, options, whitelist
+        )
+
+    @staticmethod
+    def _finish_scan(issues, warnings, was_cancelled, emit, cell_records, staged_paragraphs, options, whitelist):
         if not was_cancelled:
             emit(91, "본문 연속 공백 · 조사 호응 · 로컬 문법 보완 전수 검사 중...")
             # Restore natural document reading order after deduplicated staging fan-out
@@ -899,6 +888,7 @@ class NoComHancomEngine:
                 start_index=len(issues),
                 stitched_paragraphs=staged_paragraphs,
                 exclude_volunteer=options.exclude_volunteer_all,
+                disabled_rules=options.disabled_rules,
                 exclude_club_names=options.exclude_club_names,
             )
             issues.extend(extra_spacing)
@@ -909,11 +899,14 @@ class NoComHancomEngine:
                     start_index=len(issues),
                     stitched_paragraphs=staged_paragraphs,
                     whitelist=whitelist,
+                    school_corrections=options.school_corrections,
+                    disabled_rules=options.disabled_rules,
                     enable_grammar_checks=options.check_korean_grammar_local,
                     enable_punctuation_checks=options.check_punctuation_integrity,
                 )
                 issues.extend(local_grammar)
             issues = deduplicate_stage1_issues(issues)
+            review_hancom_suggestions(issues)
             mark_document_repeated_terms(issues, options.spacing_policy)
 
         return issues, warnings, was_cancelled

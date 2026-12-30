@@ -17,6 +17,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from saenggibu_checker.source_map import paragraph_view
 from saenggibu_checker.models import (
     CellRecord,
     ParagraphSegment,
@@ -51,6 +52,7 @@ class _RawParaSlice:
     orig_dup_rank: int
     has_leading_space: bool
     has_trailing_space: bool
+    source_boundaries: tuple[int, ...] = ()
 
 
 @dataclass
@@ -103,13 +105,14 @@ def _extract_clean_para_slices(
 
     in_club_ctx = False
 
-    for p_txt, p_uid, lead_sp, trail_sp in zip(paras, uids, leads, trails):
-        raw_para = p_txt.strip()
+    originals = rec.raw_paragraphs if len(rec.raw_paragraphs) == len(paras) else paras
+    for p_txt, p_uid, lead_sp, trail_sp, original in zip(paras, uids, leads, trails, originals):
+        raw_para, leading, edges = paragraph_view(original, p_txt.strip())
         if not raw_para:
             continue
 
         # Normalize internal `\n` (from `<hp:lineBreak/>`) to `" "` for exact Stage-2 paragraph lookup
-        orig_para_flat = raw_para.replace("\n", " ")
+        orig_para_flat = original.replace("\n", " ")
 
         # Split on internal `\n` while preserving exact 1-char-per-break base offset into `raw_para`
         sub_lines: list[tuple[str, int]] = []
@@ -150,6 +153,8 @@ def _extract_clean_para_slices(
 
             is_first_sub = (sub_idx == 0)
             is_last_sub = (sub_idx == len(sub_lines) - 1)
+            start = sub_base_off + orig_off
+            boundaries = edges[start:start + len(cleaned) + 1]
             slices.append(
                 _RawParaSlice(
                     cell_record=rec,
@@ -157,7 +162,8 @@ def _extract_clean_para_slices(
                     para_uid=p_uid,
                     orig_para_text=orig_para_flat,
                     clean_text=cleaned,
-                    orig_offset=sub_base_off + orig_off,
+                    orig_offset=boundaries[0] if boundaries else leading + start,
+                    source_boundaries=boundaries,
                     orig_dup_rank=para_rank,
                     has_leading_space=(lead_sp if is_first_sub else False),
                     has_trailing_space=(trail_sp if is_last_sub else False),
@@ -183,6 +189,17 @@ def _can_stitch_records(prev_chain: _LogicalCellChain, nxt: CellRecord) -> bool:
         return False
 
     prev_rec = prev_chain.records[-1]
+
+    if nxt.field_state != "present" or prev_rec.field_state != "present":
+        return False
+    if prev_rec.student_key and nxt.student_key and nxt.student_key != prev_rec.student_key:
+        return False
+    if prev_rec.grade and nxt.grade and (prev_rec.grade, prev_rec.class_no) != (nxt.grade, nxt.class_no):
+        return False
+    if prev_rec.header_signature and nxt.header_signature and prev_rec.header_signature != nxt.header_signature:
+        return False
+    if prev_rec.col_index != nxt.col_index:
+        return False
 
     # Guard against merging different subjects/areas (e.g. 국어 row vs 수학 row)
     if prev_chain.sub_key and nxt.sub_key and prev_chain.sub_key != nxt.sub_key:
@@ -300,6 +317,7 @@ def _build_stitched_paragraphs_for_chain(chain: _LogicalCellChain) -> tuple[list
                     virtual_start=v_start,
                     virtual_end=v_end,
                     orig_offset=sl.orig_offset,
+                    source_boundaries=sl.source_boundaries,
                 )
             )
         v_text = "".join(parts)
@@ -350,6 +368,7 @@ def stitch_table_records(
                     virtual_start=0,
                     virtual_end=len(sl.clean_text),
                     orig_offset=sl.orig_offset,
+                    source_boundaries=sl.source_boundaries,
                 )
                 doc.staged_paragraphs.append(
                     StitchedParagraph(
@@ -416,10 +435,7 @@ def stitch_table_records(
             if rec.table_index is not None:
                 prev_chain.table_indices.append(rec.table_index)
             doc.stitched_cell_count += 1
-            if rec.is_last_data_row:
-                active_by_col[col_key] = prev_chain
-            else:
-                active_by_col.pop(col_key, None)
+            active_by_col[col_key] = prev_chain
         else:
             new_chain = _LogicalCellChain(
                 records=[rec],
@@ -452,6 +468,14 @@ def stitch_table_records(
                 row_index=primary.row_index,
                 col_index=primary.col_index,
                 student_name=ch.student_name,
+                student_key=primary.student_key,
+                grade=primary.grade,
+                class_no=primary.class_no,
+                student_no=primary.student_no,
+                field_key=primary.field_key,
+                field_state=primary.field_state,
+                header_path=primary.header_path,
+                raw_paragraphs=[p for rc in ch.records for p in rc.raw_paragraphs],
                 column_role=ch.column_role,
                 is_system_cell=False,
                 is_page_continuation=False,
@@ -486,13 +510,22 @@ def resolve_issue_on_stitched_paragraph(
     cs = issue.char_start
     ce = issue.char_end
     if cs < 0 or ce <= cs:
-        if issue.original_word and issue.original_word in st_para.virtual_text:
+        if issue.original_word and st_para.virtual_text.count(issue.original_word) == 1:
             cs = st_para.virtual_text.find(issue.original_word)
             ce = cs + len(issue.original_word)
             issue.char_start = cs
             issue.char_end = ce
         else:
+            issue.review_only = True
+            issue.selected = False
+            issue.apply_reason = "검사 위치를 하나로 확정할 수 없습니다."
             return issue
+
+    if ce > len(st_para.virtual_text) or st_para.virtual_text[cs:ce] != issue.original_word:
+        issue.review_only = True
+        issue.selected = False
+        issue.apply_reason = "검사 단어가 지정 위치의 원문과 다릅니다."
+        return issue
 
     # 1) Check zero-space synthetic boundaries strictly inside (cs, ce)
     if st_para.join_boundaries:
@@ -537,9 +570,8 @@ def resolve_issue_on_stitched_paragraph(
         ov_s = max(cs, seg.virtual_start)
         ov_e = min(ce, seg.virtual_end)
         if ov_s < ov_e:
-            frag = st_para.virtual_text[ov_s:ov_e]
-            orig_s = seg.orig_offset + (ov_s - seg.virtual_start)
-            orig_e = seg.orig_offset + (ov_e - seg.virtual_start)
+            orig_s, orig_e = seg.source_range(ov_s, ov_e)
+            frag = seg.orig_para_text[orig_s:orig_e]
             overlapping.append((seg, orig_s, orig_e, frag))
 
     if not overlapping:
@@ -564,6 +596,12 @@ def resolve_issue_on_stitched_paragraph(
             "location": seg.cell_record.location,
         })
 
+    issue.student_key = st_para.primary_record.student_key
+    issue.field_key = st_para.primary_record.field_key
+    if st_para.primary_record.field_state == "uncertain":
+        issue.review_only = True
+        issue.selected = False
+        issue.apply_reason = "학생을 확정할 수 없는 행입니다."
     issue.segment_targets = targets
     issue.student_hint = st_para.location_label
 

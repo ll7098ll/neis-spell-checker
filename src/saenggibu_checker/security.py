@@ -25,7 +25,6 @@ COM_PROGID_CANDIDATES: tuple[str, ...] = (
 
 # Win32 Toolhelp32 constants (zero subprocess overhead: ~0.5ms vs ~800ms for PowerShell)
 _TH32CS_SNAPPROCESS = 0x00000002
-_PROCESS_TERMINATE = 0x0001
 _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
 
@@ -89,24 +88,6 @@ def get_running_hwp_pids() -> set[int]:
     finally:
         kernel32.CloseHandle(snap)
     return pids
-
-
-def terminate_pids(pids: set[int]) -> list[int]:
-    """Force-terminate ONLY the specified Hwp.exe PIDs spawned by this tool (~0.2ms via Win32)."""
-    kernel32 = ctypes.windll.kernel32
-    terminated: list[int] = []
-    alive = get_running_hwp_pids()
-    for pid in sorted(pids):
-        if pid not in alive:
-            continue
-        handle = kernel32.OpenProcess(_PROCESS_TERMINATE, False, int(pid))
-        if handle:
-            try:
-                if kernel32.TerminateProcess(handle, 1):
-                    terminated.append(pid)
-            finally:
-                kernel32.CloseHandle(handle)
-    return terminated
 
 
 def get_pe_file_version(path: Path) -> str:

@@ -14,15 +14,23 @@ dist_onefile/
 *.exe
 *.spec
 
-# Hancom third-party security module DLL (bundled in GitHub Release .exe; download locally to build from source)
-assets/*.dll
+# Optional local security modules are excluded from source control.
 *.dll
 
 # Local per-user settings & school-record personal data guardrails
 config/settings.json
+.env
+.env.*
+!.env.example
 *.hwpx
 *.hwp
+*.hwt
+*.hml
 *.xlsx
+*.xlsm
+*.xls
+*.csv
+*.pdf
 *.zip
 *.log
 

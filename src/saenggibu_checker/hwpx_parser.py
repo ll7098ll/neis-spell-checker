@@ -39,7 +39,7 @@ from saenggibu_checker.review_rules import (
 )
 from saenggibu_checker.whitelist import compose_compat_jamo_to_hangul, normalize_hwp_token
 
-NAME_HEADER_KEYWORDS = ("성명", "이름", "학생명", "학생성명", "학생이름", "항목성명")
+NAME_HEADER_KEYWORDS = ("성명", "이름", "학생명", "학생성명", "학생이름", "항목성명", "재학생성명")
 
 KOREAN_NAME_RE = re.compile(r"^[가-힣]{2,8}$")
 FOREIGN_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z.\-\s]{1,28}[A-Za-z]$")
@@ -221,28 +221,48 @@ def _is_header_like_row(row_cells: list[tuple[int, int, int, int, str]]) -> bool
     """Heuristic to detect header rows in multi-row NEIS tables (e.g. R0~R2)."""
     if not row_cells:
         return False
-    header_hits = 0
-    for _, _, _, _, txt in row_cells:
-        compact = re.sub(r"\s+", "", txt)
-        if not compact:
-            continue
-        if (
-            compact in SYSTEM_COLUMN_EXACT_HEADERS
-            or is_volunteer_header(compact)
-            or is_club_name_column_header(compact)
-            or any(
-                kw in compact
-                for kw in (
-                    "번호", "성명", "이름", "항목성명", "교과학습", "창의적체험", "행동특성",
-                    "출결상황", "수업일수", "결석일수", "지각", "조퇴",
-                    "특기사항", "자율·자치", "자율", "동아리", "진로", "세부능력", "비고", "과목", "영역",
-                )
-            )
-        ):
-            header_hits += 1
-    return header_hits >= max(2, len(row_cells) // 2) or (
-        len(row_cells) <= 2 and header_hits >= 1
+    tokens = [re.sub(r"\s+", "", txt) for *_, txt in row_cells if txt.strip()]
+    if not tokens:
+        return False
+    # A word in the first student's prose is not evidence of another header.
+    if any(len(t) > 36 or re.search(r"[.!?]|\d", t) for t in tokens):
+        return False
+    known = SYSTEM_COLUMN_EXACT_HEADERS | set(NAME_HEADER_KEYWORDS) | {
+        "번호", "출결상황", "출결특기사항", "출결상황특기사항", "수업일수", "결석일수", "특기사항", "비고", "동아리",
+        "자율", "진로", "자율·자치", "창의적체험활동", "일상생활활동상황", "학년", "반",
+        "활동내용", "장소또는주관기관명", "누계시간", "내용", "학기", "학번",
+    }
+    hits = sum(
+        t in known or t.startswith(("교과학습", "행동특성", "창의적체험", "세부능력", "성취수준",
+                                    "자율·자치", "자율활동", "동아리활동", "진로활동", "봉사활동"))
+        or is_club_name_column_header(t)
+        for t in tokens
     )
+    return hits == len(tokens) or (len(tokens) >= 3 and hits >= max(2, len(tokens) // 2))
+
+
+_CLASS_LABEL = re.compile(r"(?<!\d)(\d)\s*학년\s*(\d{1,2})\s*반")
+_PAGE_LABEL = re.compile(r"(?:\d+|/|\d+\s*/\s*\d+|\d{4}\.\s*\d{1,2}\.\s*\d{1,2}\.?|"
+                         r"종합일람표|[\w· ]{1,35}(?:초등학교|중학교|고등학교))")
+
+
+def _compatible_continuation(rows: list, schema: dict) -> bool:
+    """Only accept a plausible name/number layout when the header is absent."""
+    names = schema["name_cols"]
+    numbers = schema["number_cols"]
+    if not names or not rows:
+        return False
+    identified = False
+    for row in rows:
+        for _, col, _, span, text, *_ in row:
+            if col in names and text:
+                if span > 1 or not _extract_valid_student_name(text):
+                    return False
+                identified = True
+            if col in numbers and text and not re.fullmatch(r"\d{1,3}", text):
+                return False
+    return identified or bool(schema.get("class_no") and schema.get("last_key"))
+
 
 
 def _classify_header_column(
@@ -252,7 +272,8 @@ def _classify_header_column(
     exclude_club_names: bool = True,
 ) -> str:
     """Classify a table header cell as 'name' | 'club_name' | 'volunteer' | 'narrative' | 'system' | 'neutral'."""
-    if any(kw in compact for kw in NAME_HEADER_KEYWORDS):
+    # A guardian's or teacher's name is never a student identifier.
+    if compact in NAME_HEADER_KEYWORDS:
         return "name"
     if exclude_volunteer_all and is_volunteer_header(compact):
         return "volunteer"
@@ -265,6 +286,29 @@ def _classify_header_column(
     if any(kw in compact for kw in SYSTEM_COLUMN_SUBSTR_KEYWORDS):
         return "system"
     return "neutral"
+
+
+def _infer_attendance_note(roles: dict[int, str], paths: dict[int, list[str]]) -> None:
+    """An unqualified note belongs to attendance only after a unique numeric block."""
+    compact = {i: re.sub(r"\s+", "", s) for i, s in roles.items()}
+    if any("출결" in s and "특기사항" in s for s in compact.values()):
+        return
+    notes = [i for i, s in compact.items() if s == "특기사항" and len(paths[i]) == 1]
+    if len(notes) != 1:
+        return
+    note = notes[0]
+    pos = note - 1
+    events = set()
+    while pos in paths:
+        keys = {re.sub(r"\s+", "", s) for s in paths[pos]} & {
+            "수업일수", "결석일수", "결석", "지각", "조퇴", "결과",
+        }
+        if not keys:
+            break
+        events.update(keys)
+        pos -= 1
+    if len(events) >= 2 and ({"결석일수", "결석"} & events or "수업일수" in events):
+        roles[note] = "출결 특기사항"
 
 
 def parse_hwpx_structure(
@@ -284,9 +328,13 @@ def parse_hwpx_structure(
         )
         table_counter = 0
         prev_table_schema: dict | None = None
+        grade = class_no = ""
+        table_group = 0
+        assigned_names: dict[str, str] = {}
+        conflicting_keys: set[str] = set()
 
         for sec_name in section_files:
-            sec_root = etree.fromstring(zf.read(sec_name))
+            sec_root = etree.fromstring(zf.read(sec_name), parser=etree.XMLParser(resolve_entities=False, no_network=True))
 
             # Assign deterministic 0-based para_uid matching hwpx_writer.iter_document_paragraphs()
             # (excludes <hp:p> inside <hp:fieldBegin> memos so memo insertion NEVER shifts para_uid!)
@@ -294,6 +342,21 @@ def parse_hwpx_structure(
                 el: uid_seq for uid_seq, el in enumerate(iter_document_paragraphs(sec_root))
             }
 
+            raw_by_uid = {uid: _extract_paragraph_text_raw(p) for p, uid in p_uid_map.items()}
+            class_markers: dict[etree._Element, tuple[str, str]] = {}
+            current_label = (grade, class_no)
+            for node in sec_root.iter():
+                if _localname(node) == "p" and node.getparent() is sec_root:
+                    body_label = _CLASS_LABEL.fullmatch(_extract_paragraph_text_raw(node).strip())
+                    if body_label:
+                        current_label = body_label.groups()
+                elif _localname(node) == "tbl":
+                    class_markers[node] = current_label
+                    if len(node.findall("./{*}tr/{*}tc")) == 1:
+                        label = "".join(_extract_paragraph_text_raw(x) for x in node.findall("./{*}tr/{*}tc/{*}subList/{*}p"))
+                        m_label = _CLASS_LABEL.search(label) if len(label) < 40 else None
+                        if m_label:
+                            current_label = m_label.groups()
             # 1) Body paragraphs outside tables
             p_idx = 0
             for p in sec_root:
@@ -315,6 +378,8 @@ def parse_hwpx_structure(
                             is_system_cell=is_sys,
                             section_name=sec_name,
                             paragraphs=[txt],
+                            raw_paragraphs=[raw],
+                            field_key=f"{sec_name}:body:{p_idx}",
                             para_uids=[p_uid_map.get(p, -1)],
                             para_leading_spaces=[bool(raw) and raw[0].isspace()],
                             para_trailing_spaces=[bool(raw) and raw[-1].isspace()],
@@ -327,6 +392,10 @@ def parse_hwpx_structure(
                 if _localname(tbl) != "tbl":
                     continue
                 table_counter += 1
+                next_grade, next_class = class_markers[tbl]
+                if grade and (grade, class_no) != (next_grade, next_class):
+                    prev_table_schema = None
+                grade, class_no = next_grade, next_class
                 parsed_rows: list[list[tuple[int, int, int, int, str, list[str], list[int], list[bool], list[bool]]]] = []
                 r_idx = 0
                 for tr in tbl:
@@ -368,15 +437,23 @@ def parse_hwpx_structure(
                 if len(parsed_rows) == 1 and total_cells == 1:
                     _, _, _, _, cell_txt, c_paras, c_uids, c_leads, c_trails = parsed_rows[0][0]
                     if cell_txt:
+                        is_meta = bool(_PAGE_LABEL.fullmatch(cell_txt) or
+                                       (_CLASS_LABEL.search(cell_txt) and len(cell_txt) < 40) or
+                                       is_neis_system_line(cell_txt) or
+                                       re.search(r"/\d{4}\.\d{1,2}\.\d{1,2} +\d{1,2}:\d{2}/", cell_txt))
+                        if not is_meta:
+                            prev_table_schema = None
                         records.append(
                             CellRecord(
-                                location=f"표{table_counter} 행1 열1 (메타)",
+                                location=f"표{table_counter} 행1 열1" + (" (메타)" if is_meta else ""),
                                 text=cell_txt,
                                 table_index=table_counter,
                                 row_index=1,
                                 col_index=1,
-                                column_role="메타",
-                                is_system_cell=True,
+                                column_role="메타" if is_meta else "본문",
+                                field_key=f"{sec_name}:{table_counter}:1:1",
+                                raw_paragraphs=[raw_by_uid.get(i, "") for i in c_uids],
+                                is_system_cell=is_meta,
                                 section_name=sec_name,
                                 paragraphs=c_paras,
                                 para_uids=c_uids,
@@ -389,6 +466,8 @@ def parse_hwpx_structure(
                 # Determine header rows, student-name cols, club-name cols, sub-key cols, and column roles
                 header_row_indices: set[int] = set()
                 name_cols: set[int] = set()
+                number_cols: set[int] = set()
+                header_paths: dict[int, list[str]] = {}
                 club_name_cols: set[int] = set()
                 sub_key_cols: set[int] = set()
                 col_role_map: dict[int, str] = {}
@@ -403,7 +482,7 @@ def parse_hwpx_structure(
 
                 for r_idx, row_cells in enumerate(parsed_rows):
                     basic_cells = [(ra, ca, rs, cs, txt) for ra, ca, rs, cs, txt, *_ in row_cells]
-                    if r_idx <= 3 and _is_header_like_row(basic_cells):
+                    if r_idx == len(header_row_indices) and r_idx <= 3 and _is_header_like_row(basic_cells):
                         header_row_indices.add(r_idx)
                         for _ra, col_addr, _rs, col_span, cell_txt, *_ in row_cells:
                             compact = re.sub(r"\s+", "", cell_txt)
@@ -424,6 +503,10 @@ def parse_hwpx_structure(
                             )
                             is_generic_sub = compact in ("특기사항", "활동내용", "내용", "비고", "세부능력및특기사항", "세부능력")
                             for c_pos in range(col_addr, col_addr + col_span):
+                                header_paths.setdefault(c_pos, []).append(clean_role)
+                                if compact in ("번호", "학번"):
+                                    number_cols.add(c_pos)
+                                    system_cols.add(c_pos)
                                 prev_role = col_role_map.get(c_pos, "")
                                 prev_kind = col_kind_map.get(c_pos, "")
                                 # Preserve parent header domain for generic child headers (e.g. '봉사활동 > 특기사항', '진로활동 > 특기사항')!
@@ -454,13 +537,17 @@ def parse_hwpx_structure(
                                 if is_sub_key_hdr:
                                     sub_key_cols.add(c_pos)
 
+                _infer_attendance_note(col_role_map, header_paths)
                 is_pure_volunteer_tbl = exclude_volunteer_all and is_volunteer_table_headers(all_compact_headers)
                 header_sig = "|".join(
                     re.sub(r"\s+", "", col_role_map[k]) for k in sorted(col_role_map)
                 )
 
-                # Inherit schema on headerless continuation tables with identical column count!
-                if not header_row_indices and prev_table_schema is not None and tbl_col_cnt == prev_table_schema["col_count"]:
+                prior = prev_table_schema
+                if (not header_row_indices and prior and tbl_col_cnt == prior["col_count"]
+                        and _compatible_continuation(parsed_rows, prior)):
+                    number_cols = set(prior["number_cols"])
+                    header_paths = prior["header_paths"]
                     name_cols = set(prev_table_schema["name_cols"])
                     club_name_cols = set(prev_table_schema["club_name_cols"])
                     sub_key_cols = set(prev_table_schema["sub_key_cols"])
@@ -470,6 +557,9 @@ def parse_hwpx_structure(
                     header_sig = str(prev_table_schema["header_sig"])
                 elif header_row_indices and tbl_col_cnt >= 2:
                     prev_table_schema = {
+                        "number_cols": number_cols,
+                        "header_paths": header_paths,
+                        "class_no": class_no,
                         "col_count": tbl_col_cnt,
                         "name_cols": set(name_cols),
                         "club_name_cols": set(club_name_cols),
@@ -480,6 +570,16 @@ def parse_hwpx_structure(
                         "header_sig": header_sig,
                     }
 
+                else:
+                    prev_table_schema = None
+
+                ambiguous_identity = len(name_cols) > 1 or len(number_cols) > 1 or bool(name_cols & number_cols)
+                same_layout = bool(prior and prev_table_schema and prior["header_sig"] == header_sig)
+                if not same_layout:
+                    table_group += 1
+                previous_key = prior.get("last_key", "") if same_layout else ""
+                previous_no = prior.get("last_no", "") if same_layout else ""
+                row_numbers: dict[int, str] = {}
                 # Extract student names, sub_key (과목/영역), and dynamic club names (propagating rowSpan!)
                 row_student_map: dict[int, str] = {}
                 row_subkey_map: dict[int, str] = {}
@@ -492,6 +592,9 @@ def parse_hwpx_structure(
                     data_row_indices.append(r_idx)
                     for idx_in_row, (row_addr, col_addr, row_span, _cs, cell_txt, *_) in enumerate(row_cells):
                         compact = re.sub(r"\s+", "", cell_txt)
+                        if col_addr in number_cols and re.fullmatch(r"\d{1,3}", compact):
+                            for rr in range(row_addr, row_addr + row_span):
+                                row_numbers[rr] = str(int(compact))
                         if col_addr in sub_key_cols and compact:
                             for rr in range(row_addr, row_addr + row_span):
                                 row_subkey_map[rr] = compact
@@ -503,7 +606,7 @@ def parse_hwpx_structure(
                                         lst = row_club_names_map.setdefault(rr, [])
                                         if cn not in lst:
                                             lst.append(cn)
-                        if col_addr in name_cols:
+                        if col_addr in name_cols and not ambiguous_identity:
                             st_val = _extract_valid_student_name(cell_txt)
                             if st_val:
                                 for rr in range(row_addr, row_addr + row_span):
@@ -511,7 +614,8 @@ def parse_hwpx_structure(
                                 if st_val not in seen_names:
                                     seen_names.add(st_val)
                                     student_names.append(st_val)
-                        if compact in NAME_HEADER_KEYWORDS and idx_in_row + 1 < len(row_cells):
+                        if (not ambiguous_identity and not name_cols and compact in NAME_HEADER_KEYWORDS
+                                and idx_in_row + 1 < len(row_cells)):
                             next_cell = row_cells[idx_in_row + 1]
                             next_val = _extract_valid_student_name(next_cell[4])
                             if next_val:
@@ -524,6 +628,7 @@ def parse_hwpx_structure(
                 first_data_r = data_row_indices[0] if data_row_indices else -1
                 last_data_r = data_row_indices[-1] if data_row_indices else -1
 
+                row_keys: dict[int, str] = {}
                 # Emit CellRecords with precise domain labels, system-cell flags & stitching metadata
                 for r_idx, row_cells in enumerate(parsed_rows):
                     is_hdr_row = r_idx in header_row_indices
@@ -532,11 +637,50 @@ def parse_hwpx_structure(
                         (row_addr in row_student_map) or (col_addr in name_cols and bool(cell_txt.strip()))
                         for row_addr, col_addr, _rs, _cs, cell_txt, *_ in row_cells
                     )
-                    is_cont_row = (not is_hdr_row) and bool(name_cols) and (not row_has_student)
+                    row_id = row_cells[0][0] if row_cells else r_idx
+                    number = row_numbers.get(row_id, "")
+                    name = row_student_map.get(row_id, "")
+                    numbered = any(c in number_cols and t.strip() for _, c, _, _, t, *_ in row_cells)
+                    is_cont_row = not is_hdr_row and bool(name_cols) and not row_has_student and not numbered
+                    key = ""
+                    uncertain = ambiguous_identity and not is_hdr_row
+                    if uncertain:
+                        number = ""
+                        is_cont_row = False
+                    elif not is_hdr_row and name_cols:
+                        if is_cont_row:
+                            key, number = previous_key, previous_no
+                            uncertain = not bool(key)
+                        else:
+                            scope = f"{grade}/{class_no}" if grade and class_no else f"unknown/{table_group}"
+                            suffix = number or f"r{table_counter}.{row_id}"
+                            key = f"{scope}/{suffix}"
+                            uncertain = not name or (bool(number_cols) and not number)
+                            if not number and name and not number_cols:
+                                # A vertically merged name and its prior rows share an identity.
+                                key = row_keys.get(row_id, key)
+                                if (r_idx == first_data_r and previous_key and name == assigned_names.get(previous_key)
+                                        and row_subkey_map.get(row_id)
+                                        and row_subkey_map[row_id] == prior.get("last_subject")):
+                                    key = previous_key
+                            if name and key in assigned_names and assigned_names[key] != name:
+                                conflicting_keys.add(key)
+                                uncertain = True
+                                key = f"{scope}/r{table_counter}.{row_id}"
+                            if name:
+                                assigned_names[key] = name
+                            for ra, ca, rs, _, _, *_ in row_cells:
+                                if ca in name_cols:
+                                    for rr in range(ra, ra + rs):
+                                        row_keys[rr] = key
+                        previous_key, previous_no = ("", "") if uncertain else (key, number)
+                        if prev_table_schema is not None:
+                            prev_table_schema.update(last_key=previous_key, last_no=previous_no,
+                                                     last_subject=row_subkey_map.get(row_id, ""))
                     is_first_dr = (r_idx == first_data_r)
                     is_last_dr = (r_idx == last_data_r)
                     for row_addr, col_addr, _rs, _cs, cell_txt, c_paras, c_uids, c_leads, c_trails in row_cells:
-                        if not cell_txt:
+                        if not cell_txt and (not key or is_cont_row or is_hdr_row or col_addr in name_cols | number_cols):
                             continue
                         st_name = row_student_map.get(row_addr, "")
                         s_key = row_subkey_map.get(row_addr, "")
@@ -553,6 +697,7 @@ def parse_hwpx_structure(
 
                         is_sys = (
                             is_hdr_row
+                            or not cell_txt
                             or is_pure_volunteer_tbl
                             or is_vol_role
                             or is_vol_subkey
@@ -586,6 +731,14 @@ def parse_hwpx_structure(
                                 row_index=row_addr + 1,
                                 col_index=col_addr + 1,
                                 student_name=st_name,
+                                student_key=key,
+                                student_no=number,
+                                grade=grade,
+                                class_no=class_no,
+                                field_key=f"{sec_name}:{table_counter}:{row_addr}:{col_addr}",
+                                field_state="uncertain" if uncertain else ("present" if cell_txt else "empty"),
+                                raw_paragraphs=[raw_by_uid.get(i, "") for i in c_uids],
+                                header_path=tuple(header_paths.get(col_addr, ())),
                                 column_role=role,
                                 is_system_cell=is_sys,
                                 is_page_continuation=is_cont_row,
@@ -602,6 +755,9 @@ def parse_hwpx_structure(
                             )
                         )
 
+    for rec in records:
+        if rec.student_key in conflicting_keys:
+            rec.field_state = "uncertain"
     return records, student_names
 
 
