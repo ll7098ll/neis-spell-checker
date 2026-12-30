@@ -3,6 +3,7 @@
 from dataclasses import replace
 
 from test_gui_review import gui, sample, window
+from test_record_workflow import document
 
 from saenggibu_checker.models import IssueKind
 from saenggibu_checker.review_guidance import explanation, guidance
@@ -184,7 +185,6 @@ def test_local_review_through_copy_and_report(window, gui, tmp_path, monkeypatch
     from zipfile import ZipFile
     from openpyxl import load_workbook
     from PySide6.QtTest import QTest
-    from test_record_workflow import document
     from saenggibu_checker import pipeline
     from saenggibu_checker.settings import AppSettings
 
@@ -231,6 +231,10 @@ def test_local_review_through_copy_and_report(window, gui, tmp_path, monkeypatch
     assert window.steps[2].isChecked()
     assert window.btn_open_hwpx.isEnabled() and window.btn_open_xlsx.isEnabled()
     result, = window._last_results
+    opened = []
+    monkeypatch.setattr(window, "_safe_startfile", opened.append)
+    window.btn_open_hwpx.click()
+    assert opened == [result.output_hwpx_path] and opened[0] != source
     assert result.count_track_changed == 3 and window.result_counts[0].text() == "3건"
     assert result.output_hwpx_path != source and source.read_bytes() == original
     with ZipFile(result.output_hwpx_path) as archive:

@@ -46,6 +46,15 @@ def test_additional_examples(code, text):
     assert hit.field_key and hit.student_key
 
 
+def test_decimal_division_flags_operator_in_context_for_optional_memo():
+    text = "실험 과정에서 (소수)÷(소수)를 분석함."
+    hit, = [i for i in check(text, role=SUBJ) if i.rule_id == "fm-symbol"]
+    assert hit.matched_text == text[hit.char_start:hit.char_end] == "÷"
+    assert "(소수)÷(소수)" in hit.context
+    assert hit.severity == RuleSeverity.MEDIUM
+    assert not hit.selected and not hit.review_only
+
+
 def test_context_and_review_only():
     assert not check("해외 문화를 탐구함. 부모님의 의사를 존중함. 지식재산권 등록 절차를 배움.")
     assert not check("학급 회장을 도와줌. 회장 선거에 참여함. 수상 안전을 익힘.")

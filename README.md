@@ -2,13 +2,13 @@
 
 Windows에서 종합일람표를 읽어 맞춤법, 기재 표현, 학생 간 동일 문장, 임원 기간과 누락 후보를 점검합니다. **학생의 원문과 교정 이유를 함께 읽고, 선택한 항목만 HWPX 사본에 표시합니다.** 검사할 때 입력 자료는 이 PC에서 처리합니다.
 
-**[Windows 64비트용 v0.5.1 UI2 다운로드](https://github.com/ll7098ll/neis-spell-checker/releases/download/v0.5.1/neis-spell-checker-v0.5.1-UI2-win-x64.zip)** · [릴리스와 파일 확인값](https://github.com/ll7098ll/neis-spell-checker/releases/tag/v0.5.1) · [교사용 설명서](docs/USER_GUIDE.md) · [한글 연동 검수 결과](docs/VERIFICATION.md)
+**[Windows 64비트용 v0.5.2 UI2 다운로드](https://github.com/ll7098ll/neis-spell-checker/releases/download/v0.5.2/neis-spell-checker-v0.5.2-UI2-win-x64.zip)** · [릴리스와 파일 확인값](https://github.com/ll7098ll/neis-spell-checker/releases/tag/v0.5.2) · [교사용 설명서](docs/USER_GUIDE.md) · [한글 연동 검수 결과](docs/VERIFICATION.md)
 
 ![가상 학급의 전체 검토 화면. 선택한 지적의 앞뒤 원문, 교정안과 확인 이유를 함께 보여 줍니다.](docs/images/review.png)
 
 ## 시작하기
 
-위 ZIP을 **모두 압축 풀기**로 푼 뒤 **학교생활기록부_점검기_v0.5.1_UI2.exe**를 실행하세요. 함께 제공하는 **처음_사용하기.html**은 인터넷 없이 열립니다. 실행 파일에는 Python이 포함돼 있습니다. 한글 맞춤법 연동과 HWP 변환에는 PC에 설치된 한컴오피스 한글이 필요합니다.
+위 ZIP을 **모두 압축 풀기**로 푼 뒤 **학교생활기록부_점검기_v0.5.2_UI2.exe**를 실행하세요. 함께 제공하는 **처음_사용하기.html**은 인터넷 없이 열립니다. 실행 파일에는 Python이 포함돼 있습니다. 한글 맞춤법 연동과 HWP 변환에는 PC에 설치된 한컴오피스 한글이 필요합니다.
 
 1. **파일과 기준**에서 파일이나 폴더를 넣습니다. 학교급·학년도·작성 시점을 확인하고 **분석 시작**을 누르세요. 처음 실행할 때는 초등학교·2026학년도·작성 중이며, 저장한 설정이 있으면 그 값을 사용합니다. 띄어쓰기, 한글 표시 방식, 저장 폴더는 **검사·저장 옵션 펼치기**에서 바꿉니다.
 2. **검토**에서 **검사 범위 보기**로 파일별 판독 결과와 경고를 확인합니다. **전체 검토**에서 원문과 교정안, 이유를 함께 읽고 학생 이름을 눌러 같은 항목을 **학생별 검토**에서 엽니다.

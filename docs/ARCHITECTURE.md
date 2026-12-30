@@ -1,4 +1,4 @@
-# 학교생활기록부 점검기의 검사와 저장 구조 · v0.5.1 UI2
+# 학교생활기록부 점검기의 검사와 저장 구조 · v0.5.2 UI2
 
 `pipeline.py`는 파일별로 분석과 저장을 분리한다. `scan_document_pipeline()`은 검토할 항목과 분석 사본을 `ScanResult`에 담는다. `apply_scan_result()`는 선택한 항목으로 새 HWPX를 만들고, 실제 처리 결과를 `CheckResult`로 반환한다. 검사에 사용한 한글 엔진이 종료된 뒤에도 저장할 수 있다.
 

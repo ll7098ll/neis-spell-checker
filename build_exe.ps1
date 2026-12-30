@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$ReleaseName = "학교생활기록부_점검기_v0.5.1_UI2"
+    [string]$ReleaseName = "학교생활기록부_점검기_v0.5.2_UI2"
 )
 $ErrorActionPreference = "Stop"
 Set-Location -LiteralPath $PSScriptRoot

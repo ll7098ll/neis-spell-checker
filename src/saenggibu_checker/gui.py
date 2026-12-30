@@ -1345,10 +1345,10 @@ class MainWindow(QMainWindow):
             badge = QLabel(kind)
             badge.setStyleSheet(f"background:{paper}; color:{ink}; padding:3px 8px; border-radius:5px; "
                                 "font-size:13px; font-weight:bold;")
-            formats.addWidget(badge)
+            formats.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
             legend = QLabel(info)
             legend.setStyleSheet(hint_style)
-            formats.addWidget(legend)
+            formats.addWidget(legend, 0, Qt.AlignmentFlag.AlignVCenter)
             formats.addSpacing(17)
         formats.addStretch()
         queue.addLayout(formats)
@@ -2356,7 +2356,7 @@ class MainWindow(QMainWindow):
         cnt = len(self._files)
         self.file_count_lbl.setText(f"점검할 파일  {cnt}개" if cnt else "점검할 파일")
         self.drop_zone.setVisible(not cnt)
-        self.file_list.setVisible(bool(cnt) and self._preview_scan is None)
+        self.file_list.setVisible(bool(cnt) and not self.btn_preview_details.isChecked())
         self.btn_remove_files.setVisible(bool(cnt))
         self.btn_clear_files.setVisible(bool(cnt))
         self._update_input_summary()
@@ -2610,13 +2610,14 @@ class MainWindow(QMainWindow):
         )
         self._preview_scan = scan
         self.btn_use_preview.setEnabled(True)
-        self.file_list.hide()
         self.preview_card.show()
 
     def _toggle_preview_details(self, expanded: bool) -> None:
         scan = self._preview_scan
         expanded = expanded and scan is not None
         self.btn_preview_details.setText("접기" if expanded else "먼저 보기")
+        # Keep a single flexible content area above the format legend.
+        self.file_list.setVisible(bool(self._files) and not expanded)
         self.input_options.setVisible(not expanded)
         self.preview_details.setVisible(expanded)
         if not expanded:
@@ -2651,7 +2652,6 @@ class MainWindow(QMainWindow):
         self.preview_card.hide()
         self.preview_summary.clear()
         self.preview_summary.setToolTip("")
-        self.file_list.show()
 
     def _use_preview(self) -> None:
         worker = self._scan_worker

@@ -486,6 +486,39 @@ def test_adopt_local_immediately_while_com_is_starting(ui, monkeypatch, tmp_path
     assert cleaned == ["local"]
 
 
+@pytest.mark.parametrize("size", [(940, 680), (1220, 840), (1600, 1120)])
+def test_format_badges_keep_text_height_during_preview(ui, monkeypatch, tmp_path, size):
+    gui, window, app = ui
+    preview, _, _ = _preview_setup(ui, tmp_path, monkeypatch)
+    window.resize(*size)
+    window.show()
+    app.processEvents()
+    formats = {"HWPX", "HWP", "XLSX · XLSM · PDF"}
+    badges = {w.text(): w for w in window.file_list.parentWidget().findChildren(gui.QLabel)
+              if w.text() in formats}
+    assert badges.keys() == formats
+    heights = {key: badge.height() for key, badge in badges.items()}
+    # Pause between the local preview and Hancom completion, using the real signal.
+    monkeypatch.setattr(gui.ScanWorkerThread, "start", lambda _: None)
+    window._start_scan()
+    worker = window._scan_worker
+    monkeypatch.setattr(worker, "isRunning", lambda: True)
+    try:
+        worker.preview_ready.emit(preview)
+        for expanded in (False, True, False):
+            window.btn_preview_details.setChecked(expanded)
+            app.processEvents()
+            assert window.preview_card.isVisible()
+            assert window.preview_details.isVisible() == expanded
+            assert {key: badge.height() for key, badge in badges.items()} == heights
+            assert all(badge.height() == badge.sizeHint().height() for badge in badges.values())
+            assert window.file_list.isVisible() != expanded
+    finally:
+        window._scan_worker = None
+        window._hide_preview()
+        window._set_busy(False, active_tab=0)
+
+
 @pytest.mark.parametrize("choice", ["wait", "local", "changed", "stop", "error"])
 def test_preview_default_handoff_fallback_and_cleanup(ui, monkeypatch, tmp_path, choice):
     gui, window, app = ui
