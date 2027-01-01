@@ -1,9 +1,17 @@
 ﻿param(
-    [string]$ReleaseName = "학교생활기록부_점검기_v0.5.3_UI2"
+    [string]$ReleaseName,
+    [switch]$PublicBuild
 )
 $ErrorActionPreference = "Stop"
 Set-Location -LiteralPath $PSScriptRoot
-if ($ReleaseName -notmatch '^[가-힣A-Za-z0-9._-]+$' -or $ReleaseName -in @(".", "..")) {
+$python = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
+if (-not (Test-Path -LiteralPath $python)) { throw "uv sync --locked --group dev 명령으로 개발 환경을 준비하세요." }
+if (-not $ReleaseName) {
+    $version = & $python tools\windows_version.py
+    if ($LASTEXITCODE -ne 0) { throw "프로젝트 버전을 확인하세요." }
+    $ReleaseName = "학교생활기록부_점검기_v${version}_UI2"
+}
+if ($ReleaseName -notmatch '^[가-힣A-Za-z0-9._-]+\z' -or $ReleaseName -in @(".", "..")) {
     throw "배포 파일명을 확인하세요."
 }
 
@@ -14,12 +22,14 @@ $distExe = Join-Path $outDist "$ReleaseName.exe"
 if (Test-Path -LiteralPath $distExe) {
     throw "기존 배포본을 유지합니다. -ReleaseName 옵션으로 새 파일명을 지정하세요."
 }
-$python = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
-if (-not (Test-Path -LiteralPath $python)) { throw "uv sync --locked --group dev 명령으로 개발 환경을 준비하세요." }
 $optionalAssets = @()
 if (Test-Path -LiteralPath "assets\FilePathCheckerModule.dll" -PathType Leaf) {
+    if ($PublicBuild) { throw "공개 배포본에는 FilePathCheckerModule.dll을 포함할 수 없습니다." }
     $optionalAssets = @("--add-data", "assets\FilePathCheckerModule.dll;assets")
 }
+$versionFile = Join-Path $buildRoot "$ReleaseName.txt"
+& $python tools\windows_version.py --output "$versionFile"
+if ($LASTEXITCODE -ne 0) { throw "Windows 버전 정보 생성에 실패했습니다." }
 & $python -m PyInstaller `
     --noconfirm `
     --workpath "$buildRoot" `
@@ -27,6 +37,7 @@ if (Test-Path -LiteralPath "assets\FilePathCheckerModule.dll" -PathType Leaf) {
     --onefile `
     --windowed `
     --icon "assets\checker.ico" `
+    --version-file "$versionFile" `
     --distpath "$outDist" `
     --name "$ReleaseName" `
     --paths "src" `

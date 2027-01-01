@@ -1,5 +1,7 @@
 # 배포 구성 요소
 
+점검기 자체 코드의 [MIT 라이선스](../LICENSE)와 아래 구성 요소의 라이선스는 별도로 적용됩니다. ZIP의 `LICENSE`와 `CODE_SIGNING.md`에는 프로젝트의 사용 조건과 [코드 서명 정책](../CODE_SIGNING.md)이 들어 있습니다. v0.5.4부터 이 두 문서를 포함합니다.
+
 Windows용 ZIP의 `licenses/versions.txt`에 패키징에 사용한 환경의 버전을 기록했습니다. `licenses/`에는 Python 및 각 패키지에 함께 제공된 저작권 표시, 라이선스와 고지가 있습니다. 개발 환경의 정확한 의존성 버전은 [uv.lock](https://github.com/ll7098ll/neis-spell-checker/blob/v0.5.3/uv.lock)을 참조하세요.
 
 | 구성 요소 | 사용처 | 소스 또는 배포처 |

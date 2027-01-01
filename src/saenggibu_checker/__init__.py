@@ -1,3 +1,3 @@
 """Offline Korean school record spelling, grammar and NEIS guideline checker."""
 
-__version__ = "0.5.3"
+__version__ = "0.5.4"

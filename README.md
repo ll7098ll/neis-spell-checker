@@ -4,11 +4,15 @@ Windows에서 종합일람표를 읽어 맞춤법, 기재 표현, 학생 간 동
 
 **[Windows 64비트용 v0.5.3 UI2 다운로드](https://github.com/ll7098ll/neis-spell-checker/releases/download/v0.5.3/neis-spell-checker-v0.5.3-UI2-win-x64.zip)** · [릴리스와 파일 확인값](https://github.com/ll7098ll/neis-spell-checker/releases/tag/v0.5.3) · [교사용 설명서](docs/USER_GUIDE.md) · [검수 기록](docs/VERIFICATION.md) · [문의](#문의-및-오류-제보)
 
+**[Code signing policy](CODE_SIGNING.md)** · 현재 배포본 v0.5.3에는 전자서명이 없습니다. Windows 스마트 앱 컨트롤이 실행을 차단하면 보안 설정을 유지하고 [문의](#문의-및-오류-제보)해 주세요. v0.5.4는 서명 신청을 준비 중인 개발 버전입니다.
+
 ![가상 학급의 전체 검토 화면. 선택한 지적의 앞뒤 원문, 교정안과 확인 이유를 함께 보여 줍니다.](docs/images/review.png)
 
 ## 시작하기
 
-위 ZIP을 **모두 압축 풀기**로 푼 뒤 **학교생활기록부_점검기_v0.5.3_UI2.exe**를 실행하세요. 함께 제공하는 **처음_사용하기.html**은 인터넷 없이 열립니다. 실행 파일에는 Python이 포함돼 있습니다. 한글 맞춤법 연동과 HWP 변환에는 PC에 설치된 한컴오피스 한글이 필요합니다.
+배포 ZIP을 새 폴더에 **모두 압축 풀기**로 푼 뒤 그 안의 **학교생활기록부_점검기** 실행 파일을 엽니다. 함께 제공하는 **처음_사용하기.html**은 인터넷 없이 열립니다. 실행 파일에는 Python이 포함돼 있습니다. 한글 맞춤법 연동과 HWP 변환에는 PC에 설치된 한컴오피스 한글이 필요합니다.
+
+한글 환경을 확인할 때 별도로 설치한 [한글 자동화 모듈](assets/README.md)의 경로가 현재 사용자 레지스트리에 등록될 수 있습니다. 공개 ZIP에는 이 모듈이 포함되지 않습니다.
 
 1. **파일과 기준**에서 파일이나 폴더를 넣습니다. 학교급·학년도·작성 시점을 확인하고 **분석 시작**을 누르세요. 처음 실행할 때는 초등학교·2026학년도·작성 중이며, 저장한 설정이 있으면 그 값을 사용합니다. 띄어쓰기, 한글 표시 방식, 저장 폴더는 **검사·저장 옵션 펼치기**에서 바꿉니다.
 2. **검토**에서 **검사 범위 보기**로 파일별 판독 결과와 경고를 확인합니다. **전체 검토**에서 원문과 교정안, 이유를 함께 읽고 학생 이름을 눌러 같은 항목을 **학생별 검토**에서 엽니다.
@@ -110,13 +114,18 @@ CLI는 기본 선택 항목을 바로 적용합니다. 수동으로 선택하려
 ## 테스트와 실행 파일 빌드
 
 ```powershell
-uv run --locked pytest -q tests --ignore=tests/test_e2e_hancom.py --ignore=tests/test_e2e_nocom.py
-.\build_exe.ps1
-uv run --locked python tools/package_release.py
+uv run --locked python -m pytest -q tests --ignore=tests/test_e2e_hancom.py --ignore=tests/test_e2e_nocom.py
+.\build_exe.ps1 -PublicBuild
+.\tools\verify_windows_build.ps1
+uv run --locked python tools/package_release.py --output build/package-check
 ```
 
 한글 연동 시험은 사용자 문서가 열려 있지 않은 전용 환경에서 `uv run pytest -q tests/test_e2e_hancom.py tests/test_e2e_nocom.py`로 실행합니다. 실제 한글에서 합성 문서를 만들고 수정표시를 처리하므로 설치 버전과 보안 설정에 따라 확인 창이 나타날 수 있습니다.
 
 빌드 결과는 `dist_onefile`에 저장합니다. 같은 이름의 결과가 있으면 `-ReleaseName`으로 새 이름을 지정합니다. 배포에는 기본 사전 파일 두 개를 넣으며 개인 설정 파일을 포함하지 않습니다. 한컴 보안 모듈이 필요한 환경은 [모듈 안내](assets/README.md)를 확인하세요.
 
-검수한 실행 파일로 ZIP을 다시 만들거나 파일 무결성을 확인하려면 [배포 절차](docs/RELEASING.md)를 참조하세요.
+검수한 실행 파일로 ZIP을 다시 만들거나 파일 무결성을 확인하려면 [배포 절차](docs/RELEASING.md)를 참조하세요. [Windows 빌드 검사](https://github.com/ll7098ll/neis-spell-checker/actions/workflows/build.yml)는 서명과 배포를 실행하지 않습니다.
+
+## 라이선스
+
+이 프로젝트에서 작성한 소스는 [MIT 라이선스](LICENSE)로 제공합니다. 수정하거나 재배포할 때 저작권 표시와 허가문을 포함하세요. 외부 라이브러리와 모델에는 [각 구성 요소의 라이선스](docs/THIRD_PARTY.md)가 적용됩니다.
