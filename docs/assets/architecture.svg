@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 300" width="1120" height="300" fill="none" role="img" aria-label="일람표 다중 파싱 → 격리 한글·로컬 병렬 점검 → UI2 원문 연동 검토 → 무결성 검증 및 HWPX·Excel 사본 생성">
+  <defs>
+    <marker id="wf-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 1L10 5L0 9Z" fill="#2DD4BF"/>
+    </marker>
+  </defs>
+  <rect width="1120" height="300" rx="18" fill="#071B1E" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="1.5"/>
+  <text x="36" y="44" fill="#F8FAFC" font-family="Pretendard, 'Malgun Gothic', -apple-system, sans-serif" font-size="17.5" font-weight="700">종합일람표 파싱 → 격리 한글·로컬 병렬 점검 → UI2 전체·학생별 원문 검토 → 재검증 HWPX·Excel 출력</text>
+
+  <!-- STEP 1 -->
+  <g transform="translate(36, 72)">
+    <rect width="234" height="196" rx="12" fill="#0D2B30" stroke="#2DD4BF" stroke-opacity="0.50" stroke-width="1.2"/>
+    <rect x="16" y="16" width="68" height="22" rx="6" fill="#0D9488" fill-opacity="0.28"/>
+    <text x="50" y="31" fill="#99F6E4" font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="700" text-anchor="middle">STEP 1</text>
+    <text x="16" y="64" fill="#F8FAFC" font-family="Pretendard, 'Malgun Gothic', sans-serif" font-size="14.5" font-weight="700">다중 일람표 파싱 · 연결</text>
+    <text x="16" y="94" fill="#CBD5E1" font-family="Pretendard, 'Malgun Gothic', sans-serif" font-size="12">• HWPX · HWP(COM 변환) 파싱</text>
+    <text x="16" y="118" fill="#CBD5E1" font-family="Pretendard, 'Malgun Gothic', sans-serif" font-size="12">• XLSX·XLSM · 텍스트 PDF 지원</text>
+    <text x="16" y="142" fill="#CBD5E1" font-family="Pretendard, 'Malgun Gothic', sans-serif" font-size="12">• 페이지 잘림 연결 · 원문 좌표 매핑</text>
+    <text x="16" y="178" fill="#94A3B8" font-family="'JetBrains Mono', monospace" font-size="10.5">hwpx_parser · table_stitcher</text>
+  </g>
+  <line x1="270" y1="170" x2="300" y2="170" stroke="#2DD4BF" stroke-width="2" marker-end="url(#wf-arrow)"/>
+
+  <!-- STEP 2 -->
+  <g transform="translate(304, 72)">
+    <rect width="234" height="196" rx="12" fill="#0D2B30" stroke="#38BDF8" stroke-opacity="0.50" stroke-width="1.2"/>
+    <rect x="16" y="16" width="68" height="22" rx="6" fill="#0284C7" fill-opacity="0.28"/>
+    <text x="50" y="31" fill="#BAE6FD" font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="700" text-anchor="middle">STEP 2</text>
+    <text x="16" y="64" fill="#F8FAFC" font-family="Pretendard, 'Malgun Gothic', sans-serif" font-size="14.5" font-weight="700">백그라운드 병렬 점검</text>
+    <text x="16" y="94" fill="#CBD5E1" font-family="Pretendard, 'Malgun Gothic', sans-serif" font-size="12">• 격리 데스크톱 한글 F8 구간 분할</text>
+    <text x="16" y="118" fill="#CBD5E1" font-family="Pretendard, 'Malgun Gothic', sans-serif" font-size="12">• kiwipiepy 로컬 문법·조사·오타</text>
+    <text x="16" y="142" fill="#CBD5E1" font-family="Pretendard, 'Malgun Gothic', sans-serif" font-size="12">• 기재요령 68규칙 · 임원 · 중복</text>
+    <text x="16" y="178" fill="#94A3B8" font-family="'JetBrains Mono', monospace" font-size="10.5">isolated_hancom · review_rules</text>
+  </g>
+  <line x1="538" y1="170" x2="568" y2="170" stroke="#2DD4BF" stroke-width="2" marker-end="url(#wf-arrow)"/>
+
+  <!-- STEP 3 -->
+  <g transform="translate(572, 72)">
+    <rect width="234" height="196" rx="12" fill="#0D2B30" stroke="#FB7185" stroke-opacity="0.50" stroke-width="1.2"/>
+    <rect x="16" y="16" width="68" height="22" rx="6" fill="#E11D48" fill-opacity="0.26"/>
+    <text x="50" y="31" fill="#FECDD3" font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="700" text-anchor="middle">STEP 3</text>
+    <text x="16" y="64" fill="#F8FAFC" font-family="Pretendard, 'Malgun Gothic', sans-serif" font-size="14.5" font-weight="700">UI2 원문 연동 검토</text>
+    <text x="16" y="94" fill="#CBD5E1" font-family="Pretendard, 'Malgun Gothic', sans-serif" font-size="12">• 전체 검토 ↔ 학생별 원문 동기화</text>
+    <text x="16" y="118" fill="#CBD5E1" font-family="Pretendard, 'Malgun Gothic', sans-serif" font-size="12">• 우선 확인·확인 권장·참고 필터</text>
+    <text x="16" y="142" fill="#CBD5E1" font-family="Pretendard, 'Malgun Gothic', sans-serif" font-size="12">• 교정어 초안 · 확인/반영 분리 관리</text>
+    <text x="16" y="178" fill="#94A3B8" font-family="'JetBrains Mono', monospace" font-size="10.5">class_review · review_panel</text>
+  </g>
+  <line x1="806" y1="170" x2="836" y2="170" stroke="#2DD4BF" stroke-width="2" marker-end="url(#wf-arrow)"/>
+
+  <!-- STEP 4 -->
+  <g transform="translate(840, 72)">
+    <rect width="234" height="196" rx="12" fill="#0D2B30" stroke="#FBBF24" stroke-opacity="0.52" stroke-width="1.2"/>
+    <rect x="16" y="16" width="68" height="22" rx="6" fill="#D97706" fill-opacity="0.28"/>
+    <text x="50" y="31" fill="#FDE68A" font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="700" text-anchor="middle">STEP 4</text>
+    <text x="16" y="64" fill="#F8FAFC" font-family="Pretendard, 'Malgun Gothic', sans-serif" font-size="14.5" font-weight="700">재검증 사본 · 보고서 출력</text>
+    <text x="16" y="94" fill="#CBD5E1" font-family="Pretendard, 'Malgun Gothic', sans-serif" font-size="12">• 저장 전 예상 건수 · 원본 SHA-256</text>
+    <text x="16" y="118" fill="#CBD5E1" font-family="Pretendard, 'Malgun Gothic', sans-serif" font-size="12">• 수정표시·형광펜·메모 HWPX 작성</text>
+    <text x="16" y="142" fill="#CBD5E1" font-family="Pretendard, 'Malgun Gothic', sans-serif" font-size="12">• XML 재파싱 검증 · Excel 보고서</text>
+    <text x="16" y="178" fill="#94A3B8" font-family="'JetBrains Mono', monospace" font-size="10.5">apply_plan · hwpx_writer · reporter</text>
+  </g>
+</svg>
