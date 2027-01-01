@@ -4,7 +4,9 @@ Windows에서 종합일람표를 읽어 맞춤법, 기재 표현, 학생 간 동
 
 **[Windows 64비트용 v0.5.3 UI2 다운로드](https://github.com/ll7098ll/neis-spell-checker/releases/download/v0.5.3/neis-spell-checker-v0.5.3-UI2-win-x64.zip)** · [릴리스와 파일 확인값](https://github.com/ll7098ll/neis-spell-checker/releases/tag/v0.5.3) · [교사용 설명서](docs/USER_GUIDE.md) · [검수 기록](docs/VERIFICATION.md) · [문의](#문의-및-오류-제보)
 
-**[Code signing policy](CODE_SIGNING.md)** · 현재 배포본 v0.5.3에는 전자서명이 없습니다. Windows 스마트 앱 컨트롤이 실행을 차단하면 보안 설정을 유지하고 [문의](#문의-및-오류-제보)해 주세요. v0.5.4는 서명 신청을 준비 중인 개발 버전입니다.
+**[Code signing policy](CODE_SIGNING.md)** · 현재 배포본 v0.5.3에는 전자서명이 없습니다. Windows 스마트 앱 컨트롤이 실행을 차단하면 보안 설정을 유지하고 [문의](#문의-및-오류-제보)해 주세요. v0.5.4는 개발 중입니다.
+
+This project is applying to [SignPath Foundation](https://signpath.org/) for free code signing. No release has been signed by the Foundation yet.
 
 ![가상 학급의 전체 검토 화면. 선택한 지적의 앞뒤 원문, 교정안과 확인 이유를 함께 보여 줍니다.](docs/images/review.png)
 

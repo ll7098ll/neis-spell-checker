@@ -1,6 +1,6 @@
 # Windows 배포와 검증
 
-현재 공개 버전은 **v0.5.3 UI2**입니다. 이 버전의 실행 파일은 미서명입니다. v0.5.4에서는 SignPath Foundation 신청을 준비하고 있습니다. [Code signing policy](../CODE_SIGNING.md)에서 서명 대상과 담당자를 확인할 수 있습니다.
+현재 공개 버전은 **v0.5.3 UI2**입니다. 이 버전의 실행 파일은 미서명입니다. v0.5.4에서는 SignPath Foundation의 무료 서명 지원을 받기 위한 절차를 진행 중입니다. [Code signing policy](../CODE_SIGNING.md)에서 서명 대상과 담당자를 확인할 수 있습니다.
 
 ## 다운로드한 파일 확인하기
 

@@ -1,8 +1,8 @@
 # Code signing policy
 
-**현재 서명 상태**　공개된 [v0.5.3 UI2](https://github.com/ll7098ll/neis-spell-checker/releases/tag/v0.5.3)의 Windows 실행 파일은 미서명입니다. SignPath Foundation에 아직 신청하지 않았습니다. 파일 확인값(SHA-256)으로 받은 파일이 배포본과 같은지 비교할 수 있습니다. 게시자 서명은 별도로 확인해야 합니다.
+**현재 서명 상태**　공개된 [v0.5.3 UI2](https://github.com/ll7098ll/neis-spell-checker/releases/tag/v0.5.3)의 Windows 실행 파일은 미서명입니다. SignPath Foundation의 무료 코드 서명 지원을 받기 위한 절차를 진행 중입니다. 파일 확인값(SHA-256)으로 받은 파일이 배포본과 같은지 비교할 수 있습니다. 게시자 서명은 별도로 확인해야 합니다.
 
-**Status**　The Windows executable in v0.5.3 is unsigned. The project is preparing an application to SignPath Foundation. No application or signing request has been submitted. The following policy governs future signed releases.
+**Status**　The Windows executable in v0.5.3 is unsigned. The project is applying to SignPath Foundation. No signing request has been made. The following policy governs future signed releases.
 
 ## Scope and responsibilities
 

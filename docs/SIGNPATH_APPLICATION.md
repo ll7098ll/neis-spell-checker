@@ -1,19 +1,23 @@
 # SignPath Foundation application draft
 
-**신청 준비용 초안입니다.** 아직 신청하거나 서명을 요청하지 않았습니다. 아래 영문은 [신청 페이지](https://signpath.org/apply)에 옮겨 쓸 수 있는 답변 초안입니다. 제출 전 공개 링크, 검증 결과와 다운로드 수를 다시 확인하세요. 신청자의 이메일 등 연락처는 공식 양식에서만 입력하세요.
+**공개 프로젝트에 관한 신청 자료입니다.** 아래 내용은 [재단 신청 양식](https://signpath.org/apply)에 활용할 수 있는 초안입니다. 신청자 개인정보와 접수 내역은 이 문서에 기록하지 않습니다. 서명 여부는 [Code signing policy](../CODE_SIGNING.md)에서 확인하세요.
 
 ## Project information
 
 | Field | Proposed answer |
 | --- | --- |
 | Project | 학교생활기록부 점검기 (Korean School Record Checker) |
+| Tagline | An offline Windows tool that helps teachers in South Korea review school records. |
+| Category | Educational |
+| Maintainer type | Individual maintainer(s) |
+| Build system | GitHub Actions |
 | Maintainer and proposed signing approver | [ll7098ll](https://github.com/ll7098ll) |
 | Source and project home | https://github.com/ll7098ll/neis-spell-checker |
 | Distribution | [GitHub Releases](https://github.com/ll7098ll/neis-spell-checker/releases) · [v0.5.3 sample release](https://github.com/ll7098ll/neis-spell-checker/releases/tag/v0.5.3) |
 | License for project code | [MIT](../LICENSE) · [Third-party notices](THIRD_PARTY.md) |
 | Target | Windows x64, portable PyInstaller executable packaged in a ZIP with documentation and license notices |
 | Policies | [Code signing policy](../CODE_SIGNING.md) · [Privacy policy](PRIVACY.md) |
-| Build verification | [Windows build workflow](../.github/workflows/build.yml) · [GitHub-hosted runs](https://github.com/ll7098ll/neis-spell-checker/actions/workflows/build.yml) |
+| Build verification | [Windows build workflow](../.github/workflows/build.yml) · [Source commit](https://github.com/ll7098ll/neis-spell-checker/commit/7ef2f73dff8bc8e0a82b291519f7ba89ebafaa71) · [GitHub-hosted Windows run](https://github.com/ll7098ll/neis-spell-checker/actions/runs/53081719290) |
 
 ## What does the project do?
 
